@@ -120,6 +120,12 @@ class QualificationAgent:
         )
 
     def _question_for_field(self, field: str) -> str:
+        if field == "location":
+            invalid_attempt = self.memory.data.get("invalid_location_attempt")
+            if invalid_attempt:
+                self.memory.data["invalid_location_attempt"] = ""
+                self.memory.save()
+                return f"We don't have a branch in {invalid_attempt}. Our active locations are Koramangala, Whitefield, and JP Nagar. Which of these works best for you?"
         if field == "time_preference":
             return "What time works best: morning, afternoon, evening, or a specific time?"
         if field == "selected_slot":
@@ -243,6 +249,18 @@ class QualificationAgent:
             location = self.memory._extract_location(lowered)
             if location:
                 self.memory.set_field("location", location, message, expected)
+                self.memory.data["invalid_location_attempt"] = ""
+                self.memory.save()
+            else:
+                invalid_locs = (
+                    "malleswaram", "indiranagar", "jayanagar", "hsr", "marathahalli",
+                    "brookefield", "electronic city", "ecity", "btm", "banashankari",
+                    "sadashivanagar", "mg road", "ulsoor", "bellandur"
+                )
+                matched_invalid = next((loc for loc in invalid_locs if loc in lowered), "")
+                if matched_invalid:
+                    self.memory.data["invalid_location_attempt"] = matched_invalid.title()
+                    self.memory.save()
         elif expected == "age_group":
             age_group, age_detail = self.memory._extract_age_group(lowered, allow_bare_range=True)
 

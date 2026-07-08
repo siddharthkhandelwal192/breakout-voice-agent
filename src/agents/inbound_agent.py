@@ -1084,6 +1084,7 @@ class InboundAgent:
             intent=intent,
             mode=mode,
             grounded_context=grounded_context,
+            session_id=getattr(self, "session_id", ""),
         )
 
 
@@ -1241,9 +1242,6 @@ class InboundAgent:
         ):
             if not location_known:
                 return "Got it, I'll skip the first-timer filter. Which branch works best for you?"
-        preference_answer = self._recommendation_preference_update_response(lowered, intent)
-        if preference_answer:
-            return self._append_direct_answer_resume(preference_answer, waiting_before)
         if (
             intent == "escape_room_inquiry"
             and challenge == "challenging"
@@ -1321,60 +1319,6 @@ class InboundAgent:
                 )
             return ""
         return self._append_direct_answer_resume(answer, waiting_before)
-
-    def _recommendation_preference_update_response(self, lowered: str, intent: str) -> str:
-        has_recommendation_context = bool(self.memory.data.get("recommended_option") or self.memory.data.get("room"))
-        if intent != "escape_room_inquiry" and not has_recommendation_context:
-            return ""
-        if not has_recommendation_context:
-            return ""
-
-        cleaned = lowered.strip(" .!?")
-        challenge_terms = {"hard", "harder", "difficult", "challenging", "challenge", "not too easy"}
-        adventure_terms = {"adventure", "adventurous", "mission", "action"}
-        non_horror = bool(re.search(r"\b(?:not|no|avoid)\s+(?:horror|scary|spooky|jump\s*scares?)\b", cleaned))
-        wants_challenge = cleaned in challenge_terms or any(term in cleaned for term in ("harder", "challenging", "not too easy"))
-        wants_adventure = cleaned in adventure_terms or any(term in cleaned for term in ("adventure", "mission-style", "mission style"))
-        if not (non_horror or wants_challenge or wants_adventure):
-            return ""
-
-        self.memory.data["intent"] = "escape_room_inquiry"
-        if non_horror:
-            self.memory.data["theme_preference"] = "non_horror"
-        if wants_challenge:
-            self.memory.data["challenge_preference"] = "challenging"
-        if wants_adventure:
-            self.memory.data["theme_preference"] = "adventure"
-
-        prompt = "recommend a room"
-        if wants_challenge:
-            prompt += " something harder challenging"
-        if wants_adventure:
-            prompt += " adventure mission"
-        if non_horror:
-            prompt += " not horror"
-        recommendation = self._resolve_recommendation(prompt)
-        option = str(getattr(recommendation, "option", "") or "").strip()
-        if not option or option in {"challenging", "story", "adults"}:
-            options = self.recommender.available_options(self.memory.data, limit=8)
-            preferred = ["Hostage", "Undercover", "Bomb Defusal", "Classified", "Missile Attack", "Murder Mystery"]
-            option = next((room for room in preferred if room in options), self.memory.data.get("recommended_option") or "")
-        if not option:
-            return ""
-
-        self.memory.set_field("recommended_option", option, cleaned, expected_field="recommended_option")
-        self._update_discussed_options(option)
-        self.memory.save()
-
-        reasons: list[str] = []
-        if non_horror:
-            reasons.append("it avoids a horror-positioned suggestion")
-        if wants_challenge:
-            reasons.append("it is a stronger challenge fit")
-        if wants_adventure:
-            reasons.append("it has a more mission/adventure feel")
-        reason = ", and ".join(reasons) if reasons else "it better matches that preference"
-        return f"Got it — I'd adjust the pick to {option} because {reason}. Would you like to go with {option}?"
 
     def _append_direct_answer_resume(self, answer: str, waiting_before: str) -> str:
         if not waiting_before:
@@ -1598,6 +1542,10 @@ class InboundAgent:
         return f"I'd check {recommended} first{room_phrase}; {reason}."
 
     def _fallback_response(self, message: str, intent: str, recommendation, should_handoff: bool, qual_result=None, waiting_before: str = "", core_changed: bool = False) -> str:
+        if qual_result and getattr(qual_result, "response", ""):
+            if "don't have a branch in" in qual_result.response or "We don't have a branch in" in qual_result.response:
+                return qual_result.response
+
         lowered = message.lower()
         _flow_fields = set(self.memory.FLOW_FIELDS.get(intent, []))
         location_known = bool(str(self.memory.data.get("location", "")).strip())
@@ -1617,6 +1565,32 @@ class InboundAgent:
             # Location known — booking agent should handle this; return empty to let router decide
             # but provide a friendly acknowledgement
             return "Let me check that for you. Which location are you looking at?"
+
+        if self._is_fake_loading_followup(lowered):
+            if not location_known:
+                return "There is nothing you need to wait for — I can give you the options now. Which location works best for you?"
+            options = self.recommender.available_options(self.memory.data, limit=5)
+            if options:
+                return f"Here they are: {self._spoken_list(options)}. Which one would you like to hear about first?"
+            return "I do not have a matching single-room option for this group size, so the events team would need to coordinate multiple rooms."
+
+        # Short replies such as "okay" and "yeah, tell me" inherit the offer
+        # made in the previous turn. Resolve that context deterministically so
+        # the caller is not sent through another permission loop.
+        if self._is_room_options_continuation(lowered):
+            options = self.recommender.available_options(self.memory.data, limit=3)
+            location = str(self.memory.data.get("location", "")).strip()
+            if not location_known:
+                return (
+                    "Sure — you can choose from detective mysteries, rescue missions, and faster high-pressure challenges. "
+                    "Which location works best for you?"
+                )
+            if not options:
+                return (
+                    "A single room will not fit the current group, so the events team would need to coordinate multiple rooms. "
+                    "What date are you considering?"
+                )
+            return f"At {location}, I'd narrow it to {self._spoken_list(options)}. Which style sounds most fun to you?"
 
         # ------------------------------------------------------------------ #
         # BUG 2: LOCATION GUARD for room inventory / recommendation queries   #
@@ -2095,16 +2069,6 @@ class InboundAgent:
                 "The game itself runs for around 50 minutes, so please arrive 20 minutes before your slot. "
                 "Is there a particular part of the briefing you wanted to check?"
             )
-        if "wheelchair" in lowered or "accessible" in lowered or "accessibility" in lowered:
-            return "I don't have verified accessibility details for every room here, so the branch team should confirm the exact room access before you arrive."
-        if "group photo" in lowered or "photos" in lowered or "photo" in lowered:
-            return "You can ask the branch team for a quick group photo after the game; it depends on on-site timing, but it is usually a simple request."
-        if any(term in lowered for term in ("restroom", "washroom", "bathroom", "toilet", "loo")):
-            return "If someone needs the restroom mid-game, staff can help them step out safely. It may use some game time, but safety and comfort come first."
-        if "locker" in lowered or "lockers" in lowered:
-            return "I don't have verified locker details for every branch, so the branch team should confirm storage options before you arrive."
-        if "outside food" in lowered:
-            return "Outside food policies can vary by branch and booking type, so please confirm that with the branch team before carrying food in."
         # Case 5: "Which of Murder Mystery or Hostage do you suggest/recommend" (including pronominal reference check)
         is_pronominal_suggest = ("suggest" in lowered or "recommend" in lowered or "lean" in lowered) and (
             ("murder mystery" in lowered and "hostage" in lowered) or 
@@ -2214,8 +2178,6 @@ class InboundAgent:
             return "Great. JP Nagar has Murder Mystery, Hostage, and Prison Break. Murder Mystery and Hostage are easier to start with, while Prison Break is more mission-style. What age group is the team?"
         if "hostage" in lowered and ("age" in lowered or "limit" in lowered):
             return "Hostage is listed for ages 9 and above."
-        if "outside food" in lowered:
-            return "Outside food policies can vary by branch and booking type, so please confirm that with the branch team before carrying food in."
         if "food" in lowered:
             return self._food_faq_answer(lowered)
         if "dress code" in lowered or "what should i wear" in lowered or re.search(r"\bwear\b", lowered):
@@ -2432,15 +2394,6 @@ class InboundAgent:
                 if capacity:
                     return f"Great. {location} can accommodate approximately {capacity}. What date were you thinking of visiting us for the party?"
             return "Got it. What date are you planning for?"
-        if field == "room":
-            recommended = str(self.memory.data.get("recommended_option") or "").strip()
-            if recommended:
-                return f"Would you like to book {recommended}, or choose another room?"
-            return "Do you already have a room in mind, or would you like a recommendation?"
-        if field in {"preferred_time", "time_preference"}:
-            return "What time works best: morning, afternoon, evening, or a specific time?"
-        if field == "selected_slot":
-            return "Which available slot would you prefer?"
         if field == "company_size":
             return "Roughly how many employees are joining?"
         if field == "customer_name":
@@ -3506,6 +3459,24 @@ class InboundAgent:
     def _is_affirmative_follow_up(lowered: str) -> bool:
         return lowered.strip(" .!?") in {"yes", "yes please", "sure", "okay", "ok", "please do"}
 
+    def _is_room_options_continuation(self, lowered: str) -> bool:
+        cleaned = re.sub(r"[^a-z0-9']+", " ", lowered.lower()).strip()
+        continuation = cleaned in {
+            "okay", "ok", "sure", "yes", "yes please", "yeah", "yep",
+            "tell me", "yeah tell me", "yes tell me", "please tell me",
+            "go ahead", "what are they", "show me", "list them",
+        }
+        if not continuation:
+            return False
+        for turn in reversed(self.memory.data.get("conversation", [])[-6:]):
+            if turn.get("role") != "agent":
+                continue
+            previous = str(turn.get("content") or "").lower()
+            return bool(
+                re.search(r"\b(?:rooms?|room options?|available options?|recommendation|which style|full list)\b", previous)
+            )
+        return False
+
     @staticmethod
     def _is_contextual_best_question(lowered: str) -> bool:
         cleaned = lowered.strip(" .!?")
@@ -3563,13 +3534,25 @@ class InboundAgent:
 
     @staticmethod
     def _is_room_inventory_query(lowered: str) -> bool:
-        cleaned = lowered.strip(" .!?")
+        cleaned = re.sub(r"[^a-z0-9']+", " ", lowered.lower()).strip()
         if re.search(r"\b(?:recommend|recommendation|suggest|choose)\b", cleaned):
             return False
         return bool(
             re.search(r"\bwhat\s+rooms?\s+(?:do|are)\b", cleaned)
             or re.search(r"\b(?:all|rooms?|games?)\s+(?:are\s+)?available\b", cleaned)
-            or cleaned in {"what are all available", "what do you have", "show me all rooms"}
+            or cleaned in {
+                "all rooms", "all the rooms", "all of them", "the full list", "full list",
+                "what are all available", "what do you have", "show me all rooms", "list all rooms",
+            }
+        )
+
+    def _is_fake_loading_followup(self, lowered: str) -> bool:
+        if not re.search(r"\b(?:why|still|isn't|is not|not)\b.*\bload(?:ing|ed)?\b|\bnot loading\b", lowered):
+            return False
+        return any(
+            turn.get("role") == "agent"
+            and re.search(r"\b(?:loading|hold on|one moment|try again)\b", str(turn.get("content") or "").lower())
+            for turn in self.memory.data.get("conversation", [])[-6:]
         )
 
     @staticmethod

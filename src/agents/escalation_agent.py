@@ -58,6 +58,15 @@ class EscalationAgent:
         r"|\bgive\s+me\s+(?:a\s+)?refund\b",
         re.IGNORECASE,
     )
+    LANGUAGE_REQUEST = re.compile(
+        r"\b(?:speak|talk|chat|understand|conversing|support|configured)\s+(?:in\s+)?(?:hindi|kannada|tamil|telugu|bengali|marathi|spanish|french|german)\b"
+        r"|\b(?:hindi|kannad|kannada)\s+(?:please|batao|mei|mein|me)\b",
+        re.IGNORECASE,
+    )
+    POLICY_DISPUTE = re.compile(
+        r"\b(?:policy\s+(?:is\s+)?(?:completely\s+)?unfair|unfair\s+policy|dispute\s+(?:this\s+)?charge|refuse\s+(?:to\s+pay\s+)?(?:this\s+)?charge|charging\s+me\s+wrong|illegal\s+charge|refund\s+dispute|policy\s+dispute|cancel\s+without\s+fee|not\s+paying\s+fee|unauthorized\s+charge)\b",
+        re.IGNORECASE,
+    )
     MISUNDERSTANDING = (
         "that's not what i asked", "that is not what i asked", "you keep asking",
         "you keep repeating", "i already told you", "not listening", "not understanding", "you misunderstood",
@@ -132,6 +141,10 @@ class EscalationAgent:
             reason = "Booking or integration failure"
         elif repeated_loop and negative_count >= 1:
             reason = "Repeated conversation loop detected"
+        elif self.LANGUAGE_REQUEST.search(message):
+            reason = "Customer requested language or translation not supported by AI"
+        elif self.POLICY_DISPUTE.search(message):
+            reason = "Customer disputed venue policy or charges"
         elif any(term in lowered for term in ("refund dispute", "policy dispute", "this policy is unfair", "refuse this charge")):
             reason = "Policy or refund dispute"
 

@@ -206,6 +206,20 @@ class BookingOrchestrator:
                     len(display_slots),
                 )
 
+            alternative_games = []
+            if not bookable_display_slots:
+                try:
+                    all_games = self.booking_provider.get_booking_games(location_id) or []
+                    for g in all_games:
+                        g_min = self._optional_int(g.get("peopleMin"))
+                        g_max = self._optional_int(g.get("peopleMax"))
+                        g_name = self._record_value(g, ("gameName", "name", "title"))
+                        if g_name and g_name.lower() != room.lower():
+                            if (g_min is None or participants >= g_min) and (g_max is None or participants <= g_max):
+                                alternative_games.append(g_name)
+                except Exception:
+                    pass
+
             return {
                 "available": bool(display_slots),
                 "slots": bookable_display_slots,
@@ -226,6 +240,7 @@ class BookingOrchestrator:
                 ) or game_max,
                 "min_group_size": game_min,
                 "max_group_size": game_max,
+                "alternative_games": alternative_games,
             }
         except Exception as exc:
             self.fallback_reason = f"availability_failed:{type(exc).__name__}: {exc}"
