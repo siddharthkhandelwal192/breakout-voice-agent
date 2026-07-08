@@ -1,307 +1,367 @@
-# Breakout Inbound Agent MVP
+# Breakout Agent
 
-Local production-style MVP for Agent #1 in a multi-agent AI call center for Breakout Escape Rooms.
+> AI-powered inbound sales and booking assistant for Breakout Escape Rooms.
 
-This is not a chatbot. It is an inbound intake agent that greets customers, detects intent, answers basic company questions, recommends suitable rooms or packages, collects missing details, generates a structured handoff summary, and routes to the next agent.
+Multi-channel (web chat, WhatsApp, voice) conversation agent that handles the full customer journey — from first inquiry to confirmed booking and payment — using OpenAI, Kreeda, WATI, and Vapi.
 
-## Stack
+---
 
-- Python
-- Ollama
-- Qwen3:8b
-- Whisper for speech-to-text
-- pyttsx3 for text-to-speech
-- No OpenAI APIs
-- No Claude APIs
-- No cloud services
+## Quick Start
 
-## Project Structure
+```bash
+git clone https://github.com/your-org/breakout-agent
+cd breakout-agent/Breakout-Agent
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env       # fill in credentials
+uvicorn app:app --reload
+```
 
-```text
+Health check:
+```bash
+curl http://localhost:8000/health
+```
+
+---
+
+## Documentation
+
+| Document | Description |
+|---|---|
+| [docs/PRODUCTION_HANDOVER.md](docs/PRODUCTION_HANDOVER.md) | Master handover — full system reference |
+| [docs/FRONTEND_INTEGRATION.md](docs/FRONTEND_INTEGRATION.md) | Frontend integration guide — all response objects |
+| [docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md) | Full API endpoint reference |
+| [docs/deployment/DEPLOYMENT.md](docs/deployment/DEPLOYMENT.md) | Deployment guide (local + VPS + all integrations) |
+| [docs/architecture/SYSTEM_ARCHITECTURE.md](docs/architecture/SYSTEM_ARCHITECTURE.md) | System architecture diagrams |
+| [docs/architecture/CONVERSATION_FLOW.md](docs/architecture/CONVERSATION_FLOW.md) | Conversation flow diagrams |
+| [docs/architecture/PROJECT_STRUCTURE.md](docs/architecture/PROJECT_STRUCTURE.md) | Detailed project structure |
+
+---
+
+## Project Overview
+
+The Breakout Agent is not a chatbot. It is a production-grade inbound AI agent that:
+
+- **Detects customer intent** (escape room, birthday, corporate, etc.)
+- **Qualifies leads** (collects name, phone, location, group size, date)
+- **Recommends rooms** based on group profile using a deterministic engine
+- **Books via Kreeda API** (real-time availability, slot selection, booking creation)
+- **Sends payment links** via WhatsApp (WATI)
+- **Escalates to human** staff when needed
+- **Records conversation intelligence** to the Closiro CRM
+
+---
+
+## Architecture
+
+```
+Transport Layer: Web Chat | WhatsApp (WATI) | Voice (Vapi)
+                              ↓
+                         dispatch()
+                              ↓
+              ConversationGuard → ConversationManager
+                    ↓                      ↓
+             InboundAgent            BookingAgent
+          (FAQ, qualification,     (Kreeda availability,
+           recommendation)          slot selection, payment)
+                              ↓
+              SentimentAgent + EscalationAgent
+                              ↓
+              ConversationIntelligenceAgent
+                              ↓
+                     Closiro CRM Store
+```
+
+---
+
+## Folder Structure
+
+```
 Breakout-Agent/
-├── knowledge/
+├── README.md                     ← This file
+├── CHANGELOG.md                  ← Version history
+├── .env.example                  ← Environment template
+├── .gitignore
+├── requirements.txt
+├── app.py                        ← FastAPI app + Closiro CRM API
+├── main.py                       ← CLI entry point + dispatch()
+│
+├── docs/
+│   ├── PRODUCTION_HANDOVER.md    ← Master handover document
+│   ├── FRONTEND_INTEGRATION.md   ← Frontend guide
+│   ├── API_DOCUMENTATION.md      ← API reference
+│   ├── architecture/
+│   │   ├── SYSTEM_ARCHITECTURE.md
+│   │   ├── CONVERSATION_FLOW.md
+│   │   └── PROJECT_STRUCTURE.md
+│   ├── deployment/
+│   │   └── DEPLOYMENT.md
+│   └── reports/
+│       ├── DUPLICATE_CODE_REPORT.md
+│       ├── production/           ← Active production reports
+│       └── archived/             ← Historical dev/QA reports
+│
+├── src/
+│   ├── agents/
+│   │   ├── inbound_agent.py      ← Primary sales agent
+│   │   ├── booking_agent.py      ← Booking state machine
+│   │   ├── escalation_agent.py
+│   │   ├── sentiment_agent.py
+│   │   ├── evaluation_agent.py
+│   │   ├── follow_up_agent.py
+│   │   ├── conversation_intelligence_agent.py
+│   │   └── handoff_summary_agent.py
+│   ├── orchestration/
+│   │   ├── conversation_manager.py  ← Message routing
+│   │   ├── booking_orchestrator.py  ← Booking state machine
+│   │   └── router.py
+│   ├── services/
+│   │   ├── recommendation_engine.py
+│   │   ├── intent_detector.py
+│   │   ├── slot_filler.py
+│   │   ├── question_classifier.py
+│   │   ├── conversation_guard.py
+│   │   ├── conversation_intelligence.py
+│   │   ├── gpt_reasoner.py
+│   │   ├── wati_client.py
+│   │   └── venue_policy.py
+│   ├── integrations/
+│   │   ├── kreeda/               ← Kreeda booking API client
+│   │   └── langgraph/            ← LangGraph booking node
+│   ├── memory/
+│   │   ├── conversation_memory.py ← Session state + slot filling
+│   │   └── session_manager.py
+│   ├── core/
+│   │   ├── agent_response.py
+│   │   ├── conversation_modes.py
+│   │   └── handoff_generator.py
+│   ├── config/
+│   │   ├── env_loader.py
+│   │   ├── settings.py
+│   │   └── constants.py
+│   ├── knowledge/
+│   │   ├── knowledge_loader.py
+│   │   └── knowledge_retriever.py
+│   ├── logger/
+│   │   └── transcript_logger.py
+│   ├── voice/
+│   │   ├── stt/voice_input.py    ← Whisper STT (local)
+│   │   └── tts/voice_output.py   ← pyttsx3 TTS (local)
+│   └── response_composer.py      ← OpenAI personality layer
+│
+├── integrations/
+│   └── langgraph_booking_node.py  ← Root-level shim (used by tests)
+│
+├── knowledge/                    ← Runtime knowledge base
 │   ├── faq.txt
 │   ├── games.txt
 │   ├── events.txt
 │   └── policies.txt
-├── prompts/
-│   └── inbound_prompt.txt
-├── memory/
-│   └── session.json
-├── src/
-│   ├── knowledge_loader.py
-│   ├── intent_detector.py
-│   ├── recommendation_engine.py
-│   ├── conversation_memory.py
-│   ├── handoff_generator.py
-│   ├── voice_input.py
-│   ├── voice_output.py
-│   ├── router.py
-│   └── inbound_agent.py
-├── main.py
-├── requirements.txt
-└── README.md
+│
+├── prompts/                      ← Active system prompts
+│   ├── breakout_personality_prompt.txt
+│   ├── conversation_playbook.txt
+│   ├── inbound_prompt.txt
+│   └── transcript_examples.json
+│
+├── tests/                        ← 45 test files
+├── scripts/                      ← Dev + demo scripts
+├── web_chat/                     ← Embedded web chat frontend
+├── memory/                       ← Runtime session files (gitignored)
+├── logs/                         ← Conversation logs (gitignored)
+└── scratch/
+    └── archived/                 ← Historical probe outputs
 ```
 
-## Responsibilities
-
-The inbound agent can:
-
-- Greet customers.
-- Understand customer intent.
-- Answer basic company questions.
-- Explain Breakout services.
-- Recommend suitable rooms or packages.
-- Collect name, phone, location, participants, event type, and preferred date.
-- Store conversation memory.
-- Generate a structured handoff summary.
-- Route to the next agent.
-
-The inbound agent must not:
-
-- Create bookings.
-- Process payments.
-- Approve refunds.
-- Confirm availability.
-- Resolve complaints.
-- Make business decisions.
-
-## Supported Intents
-
-- `escape_room_inquiry`
-- `birthday_party`
-- `bachelor_party`
-- `farewell_party`
-- `couple_event`
-- `corporate_event`
-- `virtual_event`
-- `cancellation_request`
-- `general_faq`
+---
 
 ## Setup
 
-Install Ollama and pull the local model:
+### Prerequisites
+
+- Python 3.9+
+- macOS or Linux (Windows via WSL)
+- `brew install portaudio` (macOS, for voice mode only)
+
+### Install
 
 ```bash
-ollama pull qwen3:8b
-```
-
-Create a virtual environment and install dependencies:
-
-```bash
-cd Breakout-Agent
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Some systems need PortAudio for microphone input:
+### Environment Variables
 
 ```bash
-brew install portaudio
+cp .env.example .env
 ```
 
-## Run in Text Mode
+Required variables:
+
+| Variable | Description |
+|---|---|
+| `OPENAI_API_KEY` | OpenAI API key (optional — fallback works without it) |
+| `BOOKING_BASE_URL` | Kreeda API URL (`https://bs.kreeda.icu`) |
+| `BOOKING_API_KEY` | Kreeda authentication key |
+| `BOOKING_PROVIDER` | `auto` (recommended) or `simulator` |
+| `WATI_BASE_URL` | WATI WhatsApp API URL |
+| `WATI_ACCESS_TOKEN` | WATI access token |
+| `WATI_SENDER_NUMBER` | WhatsApp sender number (E.164 format) |
+
+Full variable reference: [docs/deployment/DEPLOYMENT.md](docs/deployment/DEPLOYMENT.md#2-environment-variables-reference)
+
+---
+
+## Running Locally
+
+### API Server
+
+```bash
+uvicorn app:app --reload
+```
+
+### Text Mode (CLI)
 
 ```bash
 python main.py --debug
 ```
 
-Use deterministic fallback responses without Ollama:
-
-```bash
-python main.py --no-ollama --debug
-```
-
-Reset memory at startup:
-
-```bash
-python main.py --reset-memory --debug
-```
-
-Inside the app:
-
-- `/handoff` prints the current structured handoff JSON.
-- `/reset` clears the session.
-- `/quit` exits.
-
-## Run in Voice Mode
+### Voice Mode (Local)
 
 ```bash
 python main.py --voice
 ```
 
-Voice mode uses Whisper `small`, forces English transcription, and listens with voice activity detection. It starts recording when speech is detected, stops after about 0.8 seconds of silence, and then speaks the final clean response through pyttsx3. The 12-second setting is only a maximum turn length, not a fixed wait.
+---
 
-Supported stop words: `quit`, `goodbye`, `exit`, `stop`, and `bye`.
-
-The agent listens through the microphone, transcribes with Whisper, responds through the inbound agent, and speaks back through pyttsx3. Customer-facing speech contains only the final natural response.
-
-Every customer turn is stored as JSON in `logs/conversations/`, including timestamp, customer utterance, agent response, intent, collected context, route, and handoff summary.
-
-For development debugging only:
-
-```bash
-python main.py --voice --debug
-```
-
-## Uploaded Knowledge Source
-
-The runtime knowledge files in `knowledge/` are generated from the uploaded Breakout source documents:
-
-- `Escape rooms, Parties and Corporates detail.xlsx`
-- `Breakout FAQs.docx`
-- `Breakout Details - Sheet1.pdf`
-
-The agent treats those generated files as the only source of truth. If a question cannot be answered from retrieved source context, it responds:
-
-```text
-I don't currently have that information, but I can connect you with the appropriate team.
-```
-
-The helper extractor is available at:
-
-```bash
-python ../work/extract_breakout_knowledge.py
-```
-
-## Retrieval
-
-Before using Qwen, the agent performs lightweight keyword retrieval over `faq.txt`, `games.txt`, `events.txt`, and `policies.txt`, then injects only the relevant sections into the prompt. The full knowledge base is not sent to the model.
-
-## Tests
-
-Run the automated test suite:
+## Running Tests
 
 ```bash
 python -m pytest tests -q
 ```
 
-Voice architecture:
-
-```text
-Customer Voice
-↓
-Whisper
-↓
-Text
-↓
-Inbound Agent
-↓
-Knowledge Base
-↓
-Response
-↓
-pyttsx3
-↓
-Voice
+Run with output:
+```bash
+python -m pytest tests -v --tb=short
 ```
 
-## Sample Conversations
+The suite covers: conversation scenarios, booking flow, escalation, sentiment, recommendation engine, WATI, web chat, Closiro API contract, red team validation, and production regressions.
 
-### FAQ
+---
 
-Customer:
+## Conversation Pipeline
 
-```text
-What is an escape room?
+```
+Customer Message
+  → normalize_entity_aliases()
+  → SentimentAgent
+  → ConversationGuard (loop/spam detection)
+  → ConversationManager (routing)
+  → InboundAgent OR BookingAgent
+  → EscalationAgent
+  → ConversationIntelligenceAgent
+  → Closiro CRM
+  → ChatResponse
 ```
 
-Agent:
+Full flow: [docs/architecture/CONVERSATION_FLOW.md](docs/architecture/CONVERSATION_FLOW.md)
 
-```text
-Sure. An escape room is a live adventure game where your group solves clues and puzzles to complete a mission within about 60 minutes.
+---
+
+## Booking Flow
+
+1. InboundAgent recommends a room
+2. Customer accepts → routed to BookingAgent
+3. Remaining slots collected (name, phone, date, participants)
+4. Kreeda API returns available time slots
+5. Customer selects a slot
+6. Kreeda creates booking → returns `booking_id` + `paymentUrl`
+7. WATI sends payment link via WhatsApp
+8. Customer completes payment on Kreeda checkout page
+
+Full flow: [docs/PRODUCTION_HANDOVER.md#6-booking-flow](docs/PRODUCTION_HANDOVER.md#6-booking-flow)
+
+---
+
+## Payment Flow
+
+1. Booking created via `KreedaAPI.prepare_booking()`
+2. `paymentUrl` received in response
+3. `WatiClient.send_session_message()` delivers link over WhatsApp
+4. `ChatResponse.payment` contains payment URL + deadline
+5. Customer pays externally on Kreeda checkout page
+
+Full lifecycle: [docs/PRODUCTION_HANDOVER.md#7-payment-lifecycle](docs/PRODUCTION_HANDOVER.md#7-payment-lifecycle)
+
+---
+
+## Deployment
+
+See [docs/deployment/DEPLOYMENT.md](docs/deployment/DEPLOYMENT.md) for:
+
+- Local development setup
+- VPS deployment with Gunicorn + Nginx
+- Systemd service configuration
+- WATI webhook setup
+- Vapi integration
+- Kreeda API configuration
+- Production checklist
+
+---
+
+## Troubleshooting
+
+| Issue | Fix |
+|---|---|
+| `booking_provider: simulator` in health | Set `BOOKING_API_KEY` + `BOOKING_BASE_URL` |
+| Responses are flat / no personality | Check `OPENAI_API_KEY` |
+| WhatsApp messages not received | Check WATI webhook URL + HTTPS |
+| Tests failing after cleanup | No `src/` files moved — imports should be intact |
+| `memory/api_sessions/` error | `mkdir -p memory/api_sessions` |
+| Port 8000 in use | `lsof -i :8000 && kill -9 <PID>` |
+
+---
+
+## Developer Workflow
+
+### Adding Knowledge
+
+Edit files in `knowledge/`:
+- `faq.txt` — frequently asked questions
+- `games.txt` — room/game descriptions
+- `events.txt` — event types and packages
+- `policies.txt` — cancellation, payment, group policies
+
+### Updating Prompts
+
+Edit files in `prompts/`:
+- `breakout_personality_prompt.txt` — agent personality and tone
+- `conversation_playbook.txt` — response patterns
+- `inbound_prompt.txt` — inbound agent system prompt
+
+> **Do not** modify `src/agents/`, `src/services/`, `src/orchestration/`, or `src/integrations/` unless you intend to change business logic.
+
+### Running Scripts
+
+```bash
+# Demo runner
+python scripts/demo_runner.py
+
+# Pre-deployment stress test
+python scripts/predeployment_stress_test.py
+
+# System diagnostics
+python scripts/system_diagnostics.py
+
+# Probe escalation
+python scripts/probe_escalation.py
 ```
 
-### Kids Recommendation
+### API Documentation
 
-Customer:
+All API endpoints are documented in [docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md).
 
-```text
-We have 6 kids aged 10.
-```
-
-Agent:
-
-```text
-Sure. Murder Mystery or Hostage would be a good fit. They are suitable for children aged 9+ and work well for beginner groups. Got it. Could you share your name and a phone number?
-```
-
-### Adult Challenge Recommendation
-
-Customer:
-
-```text
-We are adults looking for a challenging room.
-```
-
-Agent:
-
-```text
-Sure. Classified, Undercover, Prison Break, or Bomb Defusal would be a good fit. These are popular choices for adults looking for a more challenging experience. Got it. Could you share your name and a phone number?
-```
-
-### Memory
-
-Customer:
-
-```text
-My name is Rahul.
-```
-
-Customer:
-
-```text
-We want a birthday party.
-```
-
-Customer:
-
-```text
-Whitefield.
-```
-
-The agent stores the values in `memory/session.json` and uses them in future turns.
-
-### Handoff
-
-When enough information is collected, run:
-
-```text
-/handoff
-```
-
-Example output:
-
-```json
-{
-  "customer_name": "Rahul",
-  "intent": "birthday_party",
-  "location": "Whitefield",
-  "participants": 35,
-  "event_type": "Birthday Party",
-  "sentiment": "neutral",
-  "recommended_option": "Birthday Party Package",
-  "summary": "Customer name is Rahul. Intent is birthday_party. Customer is interested in Birthday Party. Preferred location is Whitefield. Group size is approximately 35. Recommended option: Birthday Party Package."
-}
-```
-
-## Next-Agent Routing
-
-Routing is handled by `src/router.py`:
-
-- Birthday party -> `birthday_booking_agent`
-- Corporate event -> `corporate_events_agent`
-- Virtual event -> `virtual_events_agent`
-- Cancellation or refund -> `refunds_or_cancellations_agent`
-- Escape room inquiry -> `booking_agent`
-- General FAQ -> stay with `inbound_agent`
-
-The router avoids handoff until most required intake fields are collected.
-
-## Notes for Production Hardening
-
-- Replace regex extraction with validated forms or a local NLU model if needed.
-- Add branch-specific opening hours, parking, pricing, and game capacity to the knowledge files.
-- Add a message queue or local event bus for the full 30-agent architecture.
-- Add unit tests around intent detection, memory extraction, and routing before deploying.
+Interactive docs are auto-generated by FastAPI:
+- Swagger UI: `http://localhost:8000/docs`
+- ReDoc: `http://localhost:8000/redoc`

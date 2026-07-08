@@ -11,7 +11,7 @@ TO INTEGRATE WITH BREAKOUT'S BOOKING SYSTEM
 Replace the body of `create()` with an HTTP POST to the booking API:
     import httpx
     response = httpx.post(
-        "https://api.breakout.in/v1/bookings",
+        f"{self.base_url}/v1/bookings",
         json=payload,
         headers={"Authorization": f"Bearer {API_KEY}"},
         timeout=10,
@@ -22,7 +22,12 @@ No other files need to change — the interface is fixed.
 """
 from __future__ import annotations
 
+import os
 import uuid
+from datetime import datetime, timedelta, timezone
+
+
+DEFAULT_BOOKING_BASE_URL = "https://bs.kreeda.icu"
 
 
 class BookingTool:
@@ -43,6 +48,10 @@ class BookingTool:
         phone       : str
     """
 
+    def __init__(self, base_url: str | None = None, api_key: str | None = None) -> None:
+        self.base_url = (base_url or os.environ.get("BOOKING_BASE_URL") or DEFAULT_BOOKING_BASE_URL).rstrip("/")
+        self.api_key = api_key if api_key is not None else os.environ.get("BOOKING_API_KEY", "")
+
     def create(self, memory: dict, chosen_slot: str) -> dict:
         """
         Create a booking from the current session memory.
@@ -56,10 +65,36 @@ class BookingTool:
         -------
         Booking confirmation dict (see module docstring).
         """
+        missing = [
+            field
+            for field in ("age_group", "location", "preferred_date", "customer_name", "phone")
+            if not memory.get(field)
+        ]
+        if not (memory.get("participants") or memory.get("company_size")):
+            missing.append("participants")
+        if missing:
+            return {
+                "booking_id": "",
+                "confirmed": False,
+                "prepared": False,
+                "error": f"Missing required booking fields: {', '.join(missing)}",
+            }
+
         booking_id = f"BRK-{uuid.uuid4().hex[:8].upper()}"
+        order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
 
         return {
             "booking_id": booking_id,
+            "booking_reference": order_id,
+            "order_id": order_id,
+            "order_url": f"https://payments.breakout.in/pay/{booking_id}",
+            "payment_url": f"https://payments.breakout.in/pay/{booking_id}?pr=true",
+            "payment_deadline": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
+            "venue_id": "sim-venue",
+            "email_notification_sent": False,
+            "whatsapp_notification_sent": False,
+            "payment_status": "UNPAID",
+            "status": "RESERVED",
             "confirmed": True,
             "location": memory.get("location", ""),
             "date": memory.get("preferred_date", ""),

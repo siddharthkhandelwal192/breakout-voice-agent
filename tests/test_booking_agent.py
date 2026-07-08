@@ -23,9 +23,9 @@ from unittest.mock import MagicMock, patch
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from src.agent_response import AgentResponse  # noqa: E402
-from src.booking_agent import BookingAgent  # noqa: E402
-from src.conversation_memory import ConversationMemory  # noqa: E402
+from src.core.agent_response import AgentResponse  # noqa: E402
+from src.agents.booking_agent import BookingAgent  # noqa: E402
+from src.memory.conversation_memory import ConversationMemory  # noqa: E402
 from src.tools.availability_tool import AvailabilityTool  # noqa: E402
 from src.tools.booking_tool import BookingTool  # noqa: E402
 
@@ -37,16 +37,19 @@ from src.tools.booking_tool import BookingTool  # noqa: E402
 def make_memory(tmp_path: Path, overrides: dict | None = None) -> ConversationMemory:
     memory = ConversationMemory(tmp_path / "session.json")
     defaults = {
-        "intent": "corporate_event",
-        "event_type": "Corporate Event",
+        "intent": "escape_room_inquiry",
+        "event_type": "Escape Room",
         "location": "Koramangala",
         "preferred_date": "18 June",
-        "participants": 20,
-        "company_size": 20,
+        "participants": 4,
+        "company_size": "",
+        "age_group": "adults",
+        "room": "Murder Mystery",
         "food_required": True,
         "budget_range": "premium",
-        "customer_name": "Siddharth",
+        "customer_name": "Siddharth Rao",
         "phone": "9876543210",
+        "time_preference": "any",
     }
     if overrides:
         defaults.update(overrides)
@@ -110,6 +113,73 @@ def test_customer_name_used_in_greeting(tmp_path: Path) -> None:
     agent = make_agent(tmp_path)
     result = agent.handle_message("ready")
     assert "Siddharth" in result.response
+
+
+def test_reschedule_policy_interrupts_slot_selection_and_resumes(tmp_path: Path) -> None:
+    agent = make_agent(tmp_path, {"location": "Whitefield"})
+    agent._state = agent._STATE_WAITING_FOR_SLOT
+    agent._available_slots = ["8:50 PM"]
+    agent._last_availability = {
+        "available": True,
+        "verified": True,
+        "slots": ["8:50 PM"],
+    }
+
+    result = agent.handle_message("And what about rescheduling?")
+
+    assert "reschedul" in result.response.lower()
+    assert "8:50 PM" in result.response
+    assert "didn't catch" not in result.response.lower()
+    assert agent._state == agent._STATE_WAITING_FOR_SLOT
+
+
+def test_kreeda_totals_are_persisted_as_price_breakdown(tmp_path: Path) -> None:
+    agent = make_agent(tmp_path)
+    booking_result = {
+        "booking_id": "bk_price",
+        "venue_id": "venue_price",
+        "totals": {"subtotal": 2800, "total": 2520, "currency": "INR"},
+    }
+
+    agent._capture_price_breakdown(booking_result)
+
+    assert booking_result["price_breakdown"]["discount"] == 280
+    assert booking_result["price_breakdown"]["discount_percent"] == 10.0
+    assert booking_result["price_breakdown"]["final_price"] == 2520
+    assert agent.memory.data["price_breakdown"] == booking_result["price_breakdown"]
+    agent.orchestrator.check_payment_status = MagicMock()
+    agent._capture_price_breakdown(booking_result)
+    agent.orchestrator.check_payment_status.assert_not_called()
+
+
+def test_room_or_location_change_clears_stale_availability_cache(tmp_path: Path) -> None:
+    """Changing constraints must not reuse slots from the previous room/location."""
+    agent = make_agent(
+        tmp_path,
+        {
+            "location": "Koramangala",
+            "room": "Hostage",
+            "preferred_date": "Tomorrow",
+            "participants": 2,
+            "preferred_period": "evening",
+            "requested_time": "evening",
+            "time_preference": "period",
+        },
+    )
+    agent._state = agent._STATE_WAITING_FOR_SLOT
+    agent._available_slots = ["9:10 PM"]
+    agent._last_availability = {"available": True, "slots": ["9:10 PM"], "location": "Koramangala"}
+    agent.memory.data["last_suggested_slots"] = ["9:10 PM"]
+
+    agent.handle_message("Actually make it 4 people, and switch to Murder Mystery at Whitefield instead.")
+
+    assert agent.memory.data["participants"] == 4
+    assert agent.memory.data["location"] == "Whitefield"
+    assert agent.memory.data["room"] == "Murder Mystery"
+    assert agent.memory.data["selected_slot"] == ""
+    assert agent.memory.data["last_suggested_slots"] == []
+    assert "9:10 PM" not in agent._available_slots
+    assert agent._last_availability.get("location") == "Whitefield"
 
 
 # ------------------------------------------------------------------ #
@@ -342,7 +412,7 @@ def test_as_state_round_trip(tmp_path: Path) -> None:
     memory2.from_state(original_state)
 
     assert memory2.data["location"] == "Koramangala"
-    assert memory2.data["customer_name"] == "Siddharth"
+    assert memory2.data["customer_name"] == "Siddharth Rao"
     assert memory2.data["preferred_date"] == "18 June"
 
 
@@ -352,7 +422,7 @@ def test_booking_agent_state_in_response(tmp_path: Path) -> None:
     result = agent.handle_message("ready")
 
     assert result.state["location"] == "Koramangala"
-    assert result.state["customer_name"] == "Siddharth"
+    assert result.state["customer_name"] == "Siddharth Rao"
 
 
 # ------------------------------------------------------------------ #
@@ -363,8 +433,8 @@ def test_dispatch_handoff_creates_booking_agent(tmp_path: Path) -> None:
     """When InboundAgent emits should_handoff=True, dispatch() must switch to BookingAgent."""
     import main as main_module
 
-    from src.inbound_agent import InboundAgent
-    from src.knowledge_loader import KnowledgeLoader
+    from src.agents.inbound_agent import InboundAgent
+    from src.knowledge.knowledge_loader import KnowledgeLoader
 
     knowledge = KnowledgeLoader(PROJECT_DIR / "knowledge").load()
     memory = make_memory(tmp_path, {"intent": "corporate_event"})
@@ -398,8 +468,8 @@ def test_dispatch_booking_agent_owns_subsequent_turns(tmp_path: Path) -> None:
     """Once active_agent is 'booking_agent', dispatch must NOT call InboundAgent."""
     import main as main_module
 
-    from src.inbound_agent import InboundAgent
-    from src.knowledge_loader import KnowledgeLoader
+    from src.agents.inbound_agent import InboundAgent
+    from src.knowledge.knowledge_loader import KnowledgeLoader
 
     knowledge = KnowledgeLoader(PROJECT_DIR / "knowledge").load()
     memory = make_memory(tmp_path)
@@ -437,8 +507,8 @@ def test_dispatch_fires_booking_agent_for_corporate_events_agent_route(tmp_path:
     """
     import main as main_module
 
-    from src.inbound_agent import InboundAgent
-    from src.knowledge_loader import KnowledgeLoader
+    from src.agents.inbound_agent import InboundAgent
+    from src.knowledge.knowledge_loader import KnowledgeLoader
 
     knowledge = KnowledgeLoader(PROJECT_DIR / "knowledge").load()
     memory = make_memory(tmp_path, {"intent": "corporate_event"})
@@ -483,7 +553,7 @@ def _make_qa_at_budget_step(tmp_path: Path) -> tuple:
     Corporate event fields in order: location, preferred_date, food_required,
     budget_range, customer_name, phone.
     """
-    from src.qualification_agent import QualificationAgent
+    from src.agents.qualification_agent import QualificationAgent
     memory = ConversationMemory(tmp_path / "session.json")
     memory.data.update({
         "intent": "corporate_event",
@@ -551,7 +621,7 @@ def test_budget_stores_canonical_not_raw_utterance(tmp_path: Path) -> None:
 
 def test_budget_extract_canonical_covers_voice_phrases(tmp_path: Path) -> None:
     """Unit-test _extract_budget_canonical directly against all expected voice phrases."""
-    from src.qualification_agent import QualificationAgent
+    from src.agents.qualification_agent import QualificationAgent
     extract = QualificationAgent._extract_budget_canonical
 
     assert extract("Premium") == "premium"
@@ -570,7 +640,7 @@ def test_budget_extract_canonical_covers_voice_phrases(tmp_path: Path) -> None:
 
 def test_budget_is_valid_covers_natural_phrases(tmp_path: Path) -> None:
     """Unit-test _is_valid_budget against natural voice phrases."""
-    from src.qualification_agent import QualificationAgent
+    from src.agents.qualification_agent import QualificationAgent
     valid = QualificationAgent._is_valid_budget
 
     assert valid("Premium")
@@ -594,8 +664,8 @@ def test_post_handoff_messages_route_to_booking_agent_not_inbound(tmp_path: Path
     """
     import main as main_module
 
-    from src.inbound_agent import InboundAgent
-    from src.knowledge_loader import KnowledgeLoader
+    from src.agents.inbound_agent import InboundAgent
+    from src.knowledge.knowledge_loader import KnowledgeLoader
 
     knowledge = KnowledgeLoader(PROJECT_DIR / "knowledge").load()
     memory = make_memory(tmp_path, {"intent": "corporate_event"})
@@ -631,3 +701,88 @@ def test_post_handoff_messages_route_to_booking_agent_not_inbound(tmp_path: Path
     assert "I've captured all the information" not in result.response, \
         f"Repeated handoff message detected: {result.response}"
 
+
+# ------------------------------------------------------------------ #
+# 15. Simulator Backend Tests                                         #
+# ------------------------------------------------------------------ #
+
+from src.agents.booking_agent import BookingSimulator, BookingError
+
+
+def test_create_and_confirm_booking():
+    agent = BookingSimulator()
+    slot = agent.add_slot("2026-07-15", "18:00", "escape_room", capacity=6)
+    available = agent.check_availability("escape_room", "2026-07-15")
+    assert any(s.slot_id == slot for s in available)
+
+    owner = "owner-123"
+    locked = agent.lock_slot(slot, owner, ttl_seconds=1)
+    assert locked is True
+
+    customer = {"customer_name": "Alex", "phone": "9876543210", "participants": 4, "owner_id": owner}
+    booking = agent.create_booking(slot, customer, require_payment=True)
+    assert booking.reference.startswith("BK-")
+    assert booking.payment_required is True
+    assert booking.payment_payload and booking.payment_payload["booking_ref"] == booking.reference
+
+    fetched = agent.get_booking(booking.reference)
+    assert fetched is not None and fetched.reference == booking.reference
+
+
+def test_prevent_double_booking():
+    agent = BookingSimulator()
+    slot = agent.add_slot("2026-07-16", "12:00", "escape_room", capacity=6)
+    owner1 = "o1"
+    agent.lock_slot(slot, owner1, ttl_seconds=1)
+    customer1 = {"customer_name": "A", "participants": 2, "owner_id": owner1}
+    booking1 = agent.create_booking(slot, customer1)
+    assert booking1 is not None
+
+    # second booking attempt should fail
+    try:
+        customer2 = {"customer_name": "B", "participants": 2, "owner_id": "o2"}
+        agent.create_booking(slot, customer2)
+        assert False, "expected BookingError"
+    except BookingError:
+        pass
+
+
+def test_reschedule_and_cancel():
+    agent = BookingSimulator()
+    slot1 = agent.add_slot("2026-07-20", "10:00", "escape_room")
+    slot2 = agent.add_slot("2026-07-21", "12:00", "escape_room")
+    owner = "o"
+    agent.lock_slot(slot1, owner)
+    booking = agent.create_booking(slot1, {"customer_name": "C", "participants": 3, "owner_id": owner})
+
+    res = agent.reschedule(booking.reference, slot2)
+    assert res.slot_id == slot2
+
+    cancelled = agent.cancel(booking.reference, reason="customer_request")
+    assert cancelled.status == "cancelled"
+
+
+def test_booking_tools_load_environment_configuration(monkeypatch) -> None:
+    monkeypatch.setenv("BOOKING_BASE_URL", "https://booking.example.test/")
+    monkeypatch.setenv("BOOKING_API_KEY", "booking-test-key")
+
+    availability = AvailabilityTool()
+    booking = BookingTool()
+
+    assert availability.base_url == "https://booking.example.test"
+    assert booking.base_url == "https://booking.example.test"
+    assert availability.api_key == "booking-test-key"
+    assert booking.api_key == "booking-test-key"
+
+
+def test_booking_tools_use_safe_default_configuration(monkeypatch) -> None:
+    monkeypatch.delenv("BOOKING_BASE_URL", raising=False)
+    monkeypatch.delenv("BOOKING_API_KEY", raising=False)
+
+    availability = AvailabilityTool()
+    booking = BookingTool()
+
+    assert availability.base_url == "https://bs.kreeda.icu"
+    assert booking.base_url == "https://bs.kreeda.icu"
+    assert availability.api_key == ""
+    assert booking.api_key == ""
