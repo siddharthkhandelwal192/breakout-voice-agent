@@ -40,6 +40,23 @@ def is_exit_command(message: str) -> bool:
     return message.lower().strip().rstrip(".!?") in EXIT_COMMANDS
 
 
+def _is_terminal_conversation_close(message: str) -> bool:
+    cleaned = re.sub(r"[^a-z0-9\s']", " ", message.lower()).strip()
+    inquiry_terms = {
+        "price", "pricing", "cost", "room", "rooms", "slot", "slots", "availability",
+        "available", "parking", "food", "cancel", "reschedule", "how", "what", "where",
+        "when", "why", "which",
+    }
+    if any(term in cleaned.split() for term in inquiry_terms):
+        return False
+    return bool(
+        re.search(r"\b(?:thanks|thank\s+you|bye|goodbye)\b", cleaned)
+        or re.search(r"\b(?:that'?s|that\s+is)\s+all\b", cleaned)
+        or re.search(r"\ball\s+set\b", cleaned)
+        or re.search(r"\bnothing\s+else\b", cleaned)
+    )
+
+
 def should_process_transcript(message: str) -> bool:
     return bool(message.strip())
 
@@ -399,6 +416,25 @@ def dispatch(
             )
             result = _enrich_conversation_result(message, inbound, result, sentiment)
             return result, booking, "escalation_agent"
+        if _is_terminal_conversation_close(message) and inbound.memory.data.get("conversation"):
+            inbound.memory.data["conversation_closed"] = True
+            inbound.memory.data["conversation_status"] = "closed"
+            inbound.memory.data["current_workflow"] = "general"
+            inbound.memory.add_turn("customer", message)
+            close_response = (
+                "Thanks for chatting with Breakout. I've saved the details we discussed, "
+                "and you can come back anytime to continue."
+            )
+            inbound.memory.add_turn("agent", close_response)
+            result = AgentResponse(
+                response=close_response,
+                intent=str(inbound.memory.data.get("intent") or "general_faq"),
+                next_agent="inbound_agent",
+                should_handoff=False,
+                state=inbound.memory.as_state(),
+            )
+            result = _enrich_conversation_result(message, inbound, result, sentiment)
+            return result, booking, "inbound_agent"
         guard_result = None
         if not _is_state_changing_booking_turn(message, inbound.memory):
             guard_result = ConversationGuard(inbound.memory).evaluate(message, active_agent)
@@ -608,7 +644,7 @@ def dispatch(
     except Exception as exc:
         # Prevent any crash, stack trace, or network exception output
         import os
-        from src.core.agent_response import AgentResponse
+        logger.exception("DISPATCH_UNHANDLED_ERROR active_agent=%s error=%s", active_agent, exc.__class__.__name__)
         
         # Enforce fail safe mode
         inbound.use_openai = False
@@ -617,8 +653,17 @@ def dispatch(
             booking.orchestrator.is_live = False
             booking.response_composer.enabled = False
 
-        # Build a safe friendly deterministic response
-        fallback_text = "I've processed your request. Let me assist you with that. Could you please confirm your name?"
+        # Build a safe friendly deterministic response. If a terminal close turn
+        # already wrote an assistant response, preserve that instead of asking a
+        # contradictory follow-up question.
+        fallback_text = ""
+        if inbound.memory.data.get("conversation_closed"):
+            for turn in reversed(inbound.memory.data.get("conversation") or []):
+                if isinstance(turn, dict) and turn.get("role") == "agent" and turn.get("content"):
+                    fallback_text = str(turn["content"])
+                    break
+        if not fallback_text:
+            fallback_text = "I've processed your request. Let me assist you with that. Could you please confirm your name?"
         fallback_result = AgentResponse(
             response=fallback_text,
             intent=str(inbound.memory.data.get("intent", "escape_room_inquiry")),

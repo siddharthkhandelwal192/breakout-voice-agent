@@ -26,6 +26,8 @@ _NEGATIVE_SENTIMENTS = {
     "angry",
     "frustrated",
     "negative",
+    "very_negative",
+    "very negative",
     "upset",
     "ready to escalate",
     "ready_to_escalate",

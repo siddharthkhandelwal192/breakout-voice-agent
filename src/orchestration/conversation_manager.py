@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from ..services.intent_detector import IntentDetector
+from ..services.intent_detector import IntentDetector, is_explicit_birthday_package_request
 from ..agents.booking_agent import BookingAgent
 from ..services.question_classifier import QuestionClassifier
 
@@ -136,8 +136,7 @@ class ConversationManager:
             return "inbound_agent", "new_corporate"
 
         # 2. Check for New Birthday Event (Category 6)
-        birthday_keywords = {"birthday", "bday", "cake", "birthday party", "kids party", "child birthday"}
-        if detected_intent == "birthday_party" or any(kw in lowered for kw in birthday_keywords):
+        if detected_intent == "birthday_party" or is_explicit_birthday_package_request(lowered):
             return "inbound_agent", "new_birthday"
 
         # 3. Explicit recommendation requests preempt active workflows.

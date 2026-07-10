@@ -15,6 +15,8 @@ from src.memory.conversation_memory import ConversationMemory  # noqa: E402
 from src.agents.inbound_agent import InboundAgent  # noqa: E402
 from src.knowledge.knowledge_loader import KnowledgeLoader  # noqa: E402
 from src.agents.qualification_agent import QualificationAgent  # noqa: E402
+from src.orchestration.conversation_manager import ConversationManager  # noqa: E402
+from src.services.intent_detector import IntentDetector  # noqa: E402
 
 
 def make_agent(tmp_path: Path) -> InboundAgent:
@@ -224,6 +226,71 @@ def test_free_form_birthday_with_guest_count_and_location(tmp_path: Path) -> Non
     response = agent.handle_message("I want a birthday party for 35 guests in Whitefield.")["response"]
     assert "Whitefield can accommodate approximately 35-40 guests" in response
     assert "date" in response.lower()
+
+
+def test_birthday_occasion_keeps_normal_escape_room_booking_flow(tmp_path: Path) -> None:
+    detector = IntentDetector()
+
+    direct = detector.detect("I want to book a normal escape room for my birthday tomorrow.")
+    follow_up = detector.detect(
+        "My occasion is a birthday, but we just want a normal escape room.",
+        previous_intent="escape_room_inquiry",
+    )
+    live_shape = detector.detect(
+        "Occasion is birthday, but this is a normal escape-room booking, not a birthday package."
+    )
+
+    assert direct.intent == "escape_room_inquiry"
+    assert follow_up.intent == "escape_room_inquiry"
+    assert live_shape.intent == "escape_room_inquiry"
+
+    memory = ConversationMemory(tmp_path / "session.json")
+    manager = ConversationManager(memory)
+    target, category = manager.determine_routing(
+        "Birthday tomorrow. Party of 4. Whitefield. Normal escape room.",
+        active_agent="inbound_agent",
+    )
+
+    assert target == "inbound_agent"
+    assert category == "new_escape_room"
+
+
+def test_live_birthday_occasion_sentence_stays_single_room_booking(tmp_path: Path) -> None:
+    from main import dispatch
+
+    agent = make_agent(tmp_path)
+    booking = None
+    active = "inbound_agent"
+
+    result, booking, active = dispatch(
+        "Hi, this is Diya. My phone is 9983340357. We are 2 adult players at Whitefield. "
+        "Occasion is birthday, but this is a normal escape-room booking, not a birthday package.",
+        agent,
+        booking,
+        active,
+    )
+
+    assert agent.memory.data["intent"] == "escape_room_inquiry"
+    assert agent.memory.data["event_type"] == "Escape Room"
+    assert "package inquiry" not in result.response.lower()
+    assert active in {"inbound_agent", "booking_agent"}
+
+
+def test_explicit_birthday_package_still_uses_birthday_flow(tmp_path: Path) -> None:
+    detector = IntentDetector()
+    result = detector.detect("I want a birthday package for 35 guests in Whitefield.")
+
+    assert result.intent == "birthday_party"
+
+    memory = ConversationMemory(tmp_path / "session.json")
+    manager = ConversationManager(memory)
+    target, category = manager.determine_routing(
+        "I want a birthday package for 35 guests in Whitefield.",
+        active_agent="inbound_agent",
+    )
+
+    assert target == "inbound_agent"
+    assert category == "new_birthday"
 
 
 def test_corporate_flow(tmp_path: Path) -> None:

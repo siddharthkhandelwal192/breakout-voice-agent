@@ -29,8 +29,10 @@ class SentimentAgent:
     """Conversation-wide sentiment tracker with legacy one-turn compatibility."""
 
     SIGNALS: tuple[tuple[str, tuple[str, ...], float], ...] = (
+        ("very_negative", ("extremely unhappy", "really unhappy", "very unhappy", "deeply unhappy", "extremely disappointed", "really disappointed", "very disappointed"), 0.94),
+        ("negative", ("unhappy", "disappointed", "dissatisfied", "poor service", "bad service", "nobody contacted me", "no one contacted me", "nobody called me", "no one called me"), 0.88),
         ("angry", ("unacceptable", "ridiculous", "furious", "very angry", "i am angry", "i'm angry", "angry", "terrible service", "service is terrible", "useless"), 0.94),
-        ("frustrated", ("frustrated", "frustrating", "going in circles", "keep suggesting", "same things", "you keep asking", "you keep repeating", "not listening", "not understanding", "i already told", "booking is wrong", "my booking is wrong", "want to speak to a human", "speak to a human", "this is wrong", "this is not helping", "this isn't helping", "not helping", "again and again", "still not working"), 0.88),
+        ("frustrated", ("frustrated", "frustrating", "going in circles", "keep suggesting", "same things", "you keep asking", "you keep repeating", "not listening", "not understanding", "i already told", "booking is wrong", "my booking is wrong", "want to speak to a human", "speak to a human", "want to speak to a manager", "speak to a manager", "talk to a manager", "human manager", "connect me to a manager", "connect me to your manager", "this is wrong", "this is not helping", "this isn't helping", "not helping", "again and again", "still not working"), 0.88),
         ("confused", ("confused", "don't understand", "do not understand", "what do you mean", "not clear", "unclear"), 0.82),
         ("urgent", ("urgent", "as soon as possible", "asap", "running late", "in a hurry", "right now", "last minute"), 0.84),
         ("hesitant", ("not sure", "maybe", "need to think", "check with", "not ready", "don't confirm", "do not confirm", "in a dilemma"), 0.80),
@@ -58,7 +60,7 @@ class SentimentAgent:
                 candidate_confidence = float(assisted.get("confidence", 0.0))
                 allowed = {
                     "frustrated", "confused", "excited", "urgent", "hesitant",
-                    "angry", "satisfied", "neutral", "curious", "ready_to_book",
+                    "angry", "negative", "very_negative", "satisfied", "neutral", "curious", "ready_to_book",
                 }
                 if candidate in allowed and candidate_confidence >= 0.65:
                     sentiment = candidate
@@ -71,10 +73,10 @@ class SentimentAgent:
         pattern_reasons = self._conversation_pattern_reasons(clean)
         recent_negative = sum(
             1 for item in history[-2:]
-            if item.get("sentiment") in {"frustrated", "angry", "upset", "urgent"}
+            if item.get("sentiment") in {"frustrated", "angry", "negative", "very_negative", "upset", "urgent"}
         )
-        escalation_recommended = sentiment in {"angry", "upset"} or (
-            sentiment in {"frustrated", "urgent"} and recent_negative >= 1
+        escalation_recommended = sentiment in {"angry", "very_negative", "upset"} or (
+            sentiment in {"frustrated", "negative", "urgent"} and recent_negative >= 1
         ) or len(pattern_reasons) >= 2
 
         profile = self._build_sentiment_profile(
@@ -181,6 +183,8 @@ class SentimentAgent:
             "hesitant": "Confused",
             "frustrated": "Frustrated",
             "angry": "Angry",
+            "negative": "Negative",
+            "very_negative": "Very Negative",
             "upset": "Upset",
         }
         current_label = label.get(current_sentiment, current_sentiment.replace("_", " ").title())
@@ -188,17 +192,17 @@ class SentimentAgent:
         score_map = {
             "excited": 0.9, "satisfied": 0.78, "ready_to_book": 0.82, "curious": 0.62,
             "neutral": 0.5, "hesitant": 0.38, "confused": 0.32, "urgent": 0.28,
-            "frustrated": 0.16, "upset": 0.12, "angry": 0.05,
+            "frustrated": 0.16, "negative": 0.14, "upset": 0.12, "very_negative": 0.08, "angry": 0.05,
         }
         sentiment_score = sum(score_map.get(item, 0.5) for item in scored) / max(len(scored), 1)
         frustration_score = min(
             1.0,
-            sum(1 for item in scored if item in {"frustrated", "angry", "upset", "urgent"}) * 0.18
+            sum(1 for item in scored if item in {"frustrated", "angry", "negative", "very_negative", "upset", "urgent"}) * 0.18
             + len(pattern_reasons) * 0.16,
         )
         labels = [label.get(str(item.get("sentiment", "neutral")), "Neutral") for item in history[-9:]]
         labels.append(current_label)
-        negative = {"Confused", "Impatient", "Frustrated", "Angry", "Upset", "Ready To Escalate"}
+        negative = {"Confused", "Impatient", "Frustrated", "Negative", "Very Negative", "Angry", "Upset", "Ready To Escalate"}
         positive = {"Interested", "Curious", "Positive", "Excited", "Ready To Book"}
         negative_count = sum(1 for item in labels if item in negative)
         positive_count = sum(1 for item in labels if item in positive)

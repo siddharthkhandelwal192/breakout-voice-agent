@@ -27,9 +27,11 @@ from src.config.env_loader import booking_provider_label
 from src.agents.booking_agent import BookingAgent
 from src.agents.conversation_intelligence_agent import ConversationIntelligenceAgent
 from src.agents.evaluation_agent import EvaluationAgent
+from src.agents.handoff_summary_agent import HandoffSummaryAgent
 from src.agents.inbound_agent import InboundAgent
 from src.integrations.closiro import (
     build_call_ended_payload,
+    build_call_started_payload,
     build_escalation_context,
     build_escalation_payload,
     get_default_closiro_client,
@@ -412,6 +414,106 @@ def _timeline_events_for_result(result: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in timeline if isinstance(item, dict)]
 
 
+def _is_escalation_active(result: Any, escalation: dict[str, Any]) -> bool:
+    return bool(
+        escalation.get("escalate")
+        or escalation.get("required")
+        or getattr(result, "next_agent", "") == "escalation_agent"
+    )
+
+
+def _ensure_escalation_handoff_summary(
+    memory: dict[str, Any],
+    result: Any,
+    response: ChatResponse | None,
+    escalation: dict[str, Any],
+) -> dict[str, Any] | None:
+    existing = (
+        getattr(result, "handoff_summary", None)
+        or (response.handoff_summary if response is not None else None)
+        or memory.get("handoff_summary")
+    )
+    if isinstance(existing, dict) and existing:
+        result.handoff_summary = existing
+        memory["handoff_summary"] = existing
+        if response is not None:
+            response.handoff_summary = existing
+        return existing
+    if not _is_escalation_active(result, escalation):
+        return None
+    try:
+        handoff = HandoffSummaryAgent().generate(memory, escalation)
+    except Exception:
+        handoff = {
+            "escalation_reason": escalation.get("reason", ""),
+            "summary": escalation.get("summary") or "Escalation requested; detailed summary unavailable.",
+        }
+    result.handoff_summary = handoff
+    memory["handoff_summary"] = handoff
+    if response is not None:
+        response.handoff_summary = handoff
+    return handoff
+
+
+def _is_terminal_escalation(escalation: dict[str, Any]) -> bool:
+    trigger = str(escalation.get("trigger") or "").lower()
+    reason = str(escalation.get("reason") or "").lower()
+    if trigger in {"human_request", "safety_concern", "refund_request", "integration_failure"}:
+        return True
+    return any(
+        term in reason
+        for term in (
+            "human",
+            "manager",
+            "safety",
+            "refund",
+            "failure",
+            "anger",
+            "angry",
+            "frustrat",
+            "negative",
+            "terrible",
+            "unhappy",
+        )
+    )
+
+
+def _should_finalize_call(
+    response: ChatResponse | None,
+    escalation_active: bool,
+    escalation: dict[str, Any] | None = None,
+) -> bool:
+    if response is None:
+        return False
+    if response.booking.get("booking_id"):
+        return True
+    summary = response.conversation_summary or {}
+    if str(summary.get("resolution_status") or summary.get("outcome") or "").lower() in {
+        "closed",
+        "resolved",
+        "completed",
+    }:
+        return True
+    return bool(escalation_active and _is_terminal_escalation(escalation or {}))
+
+
+def _should_sync_closiro_call_ended(
+    response: ChatResponse,
+    escalation_active: bool,
+    escalation: dict[str, Any],
+) -> bool:
+    trigger = str(escalation.get("trigger") or "").lower()
+    reason = str(escalation.get("reason") or "").lower()
+    frustration_only = (
+        escalation_active
+        and trigger == "frustration"
+        and not any(term in reason for term in ("human", "manager", "safety", "refund", "failure"))
+    )
+    if frustration_only and not response.booking.get("booking_id"):
+        return False
+    return _should_finalize_call(response, escalation_active, escalation)
+
+
 def _publish_realtime_updates(
     session_id: str,
     runtime: SessionRuntime,
@@ -512,7 +614,8 @@ def _publish_realtime_updates(
         _publish_realtime_event(runtime, call_id, "booking.updated", booking_payload)
 
     escalation = dict(getattr(result, "escalation", {}) or memory.get("escalation_state") or {})
-    escalation_active = bool(escalation.get("escalate") or escalation.get("required") or getattr(result, "next_agent", "") == "escalation_agent")
+    escalation_active = _is_escalation_active(result, escalation)
+    handoff_summary = _ensure_escalation_handoff_summary(memory, result, response, escalation)
     if escalation_active:
         integration_payload = _integration_payload(session_id, memory, result, response)
         _publish_realtime_event(
@@ -522,13 +625,13 @@ def _publish_realtime_updates(
             {
                 "session_id": session_id,
                 "escalation": escalation,
-                "handoff_summary": getattr(result, "handoff_summary", None) or {},
+                "handoff_summary": handoff_summary or {},
                 "escalation_payload": build_escalation_context(session_id, integration_payload),
             },
             once_key="escalation.created",
         )
 
-    if response is not None and response.booking.get("booking_id"):
+    if _should_finalize_call(response, escalation_active, escalation):
         _publish_realtime_event(
             runtime,
             call_id,
@@ -536,7 +639,7 @@ def _publish_realtime_updates(
             {
                 "session_id": session_id,
                 "conversation_summary": response.conversation_summary,
-                "handoff_summary": response.handoff_summary,
+                "handoff_summary": handoff_summary or response.handoff_summary,
                 "evaluation": response.evaluation,
                 "metrics": response.metrics,
                 "csat": response.csat,
@@ -549,7 +652,7 @@ def _publish_realtime_updates(
             "call.ended",
             {
                 "session_id": session_id,
-                "outcome": response.conversation_summary.get("outcome") or "booking_reserved",
+                "outcome": response.conversation_summary.get("outcome") or ("escalated" if escalation_active else "booking_reserved"),
                 "booking": response.booking,
                 "payment": response.payment,
             },
@@ -807,7 +910,7 @@ def _reporting_payload(
         score = 0.18
         if label in {"positive", "happy"}:
             score = 0.75
-        elif label in {"negative", "frustrated", "angry"}:
+        elif label in {"negative", "very_negative", "frustrated", "angry"}:
             score = -0.72
         sentiment_graph.append({"turn": index, "score": score, "label": label.title()})
     if not sentiment_graph:
@@ -815,9 +918,11 @@ def _reporting_payload(
 
     escalated = bool(escalation.get("escalate") or escalation.get("required"))
     booking_id = str(memory.get("booking_id") or "")
+    closed = bool(memory.get("conversation_closed") or str(memory.get("conversation_status") or "").lower() == "closed")
+    outcome = "escalated" if escalated else ("booking_reserved" if booking_id else ("closed" if closed else "in_progress"))
     final_sentiment = str(memory.get("sentiment") or "neutral").lower()
     csat_score = 4.2 + (0.5 if booking_id else 0.0) - (0.4 if escalated else 0.0)
-    if final_sentiment in {"negative", "frustrated", "angry"}:
+    if final_sentiment in {"negative", "very_negative", "frustrated", "angry"}:
         csat_score -= 1.0
     csat = {
         "score": max(1.0, min(5.0, round(csat_score, 1))),
@@ -825,12 +930,24 @@ def _reporting_payload(
         "reason": "Predicted from final sentiment, escalation state, and booking completion.",
     }
     ai_summary = dict(getattr(result, "ai_summary", {}) or {})
+    follow_up_recommendations = list(getattr(result, "follow_up_recommendations", []) or [])
+    sentiment_journey = list(sentiment.get("sentiment_journey") or [])
+    overall_sentiment = str(
+        sentiment.get("overall_sentiment")
+        or sentiment.get("current_sentiment")
+        or final_sentiment
+        or "neutral"
+    )
+    key_takeaways = list(ai_summary.get("key_takeaways") or [])
+    action_items = list(ai_summary.get("action_items") or [])
+    summary_text = str(ai_summary.get("summary") or getattr(result, "response", "") or "")
     conversation_summary = {
         "conversation_id": session_id,
         "customer_name": str(memory.get("customer_name") or ""),
         "phone": str(memory.get("phone") or ""),
         "intent": str(getattr(result, "intent", "") or memory.get("intent") or ""),
-        "outcome": "escalated" if escalated else ("booking_reserved" if booking_id else "in_progress"),
+        "outcome": outcome,
+        "resolution_status": outcome,
         "turn_count": len(transcript),
         "venue": str(memory.get("location") or ""),
         "room": str(memory.get("room") or memory.get("recommended_option") or ""),
@@ -840,7 +957,19 @@ def _reporting_payload(
         "payment_status": str(memory.get("paymentStatus") or memory.get("payment_status") or ""),
         "escalation_status": "escalated" if escalated else "none",
         "final_sentiment": final_sentiment,
-        "summary": str(ai_summary.get("summary") or getattr(result, "response", "") or ""),
+        "summary": summary_text,
+        "full_summary": summary_text,
+        "key_takeaways": key_takeaways,
+        "action_items": action_items,
+        "sentiment_journey": sentiment_journey,
+        "overall_sentiment": overall_sentiment,
+        "sentiment": final_sentiment,
+        "follow_up_recommendation": follow_up_recommendations[0] if follow_up_recommendations else None,
+        "customer_frustration": bool(
+            escalated
+            or sentiment.get("negative_sentiment")
+            or float(sentiment.get("frustration_score") or 0) >= 0.6
+        ),
     }
     customer_turns = [turn for turn in transcript if str(turn.get("role") or "").lower() == "customer"]
     joined = "\n".join(str(turn.get("text") or "") for turn in customer_turns).lower()
@@ -858,11 +987,11 @@ def _reporting_payload(
     topics = [term for term in ("parking", "food", "pricing", "birthday", "cancellation", "reschedule", "payment") if term in joined]
     learning = {
         "observed_topics": topics,
-        "drop_off_stage": "escalation" if escalated else ("payment_pending" if booking_id else "in_progress"),
+        "drop_off_stage": "escalation" if escalated else ("payment_pending" if booking_id else ("closed" if closed else "in_progress")),
         "conversation_loops_found": [],
         "backend_errors": [],
     }
-    follow_up = {"recommendations": list(getattr(result, "follow_up_recommendations", []) or [])}
+    follow_up = {"recommendations": follow_up_recommendations}
     payload = {
         "conversation_summary": conversation_summary,
         "evaluation": evaluation,
@@ -1101,19 +1230,28 @@ def _integration_payload(
             "timestamp": business_state["timestamp"],
         }
     )
+    closiro_org_id = str(os.environ.get("CLOSIRO_DEFAULT_ORG_ID", "")).strip()
+    if closiro_org_id.isdigit():
+        payload["org_id"] = int(closiro_org_id)
     return payload
 
 
 def _sync_closiro_outbound(session_id: str, runtime: SessionRuntime, result: Any, response: ChatResponse) -> None:
     memory = runtime.inbound.memory.data
     synced = set(memory.get("_closiro_synced_events") or [])
+    escalation = dict(getattr(result, "escalation", {}) or memory.get("escalation_state") or {})
+    escalation_active = _is_escalation_active(result, escalation)
+    _ensure_escalation_handoff_summary(memory, result, response, escalation)
     payload = _integration_payload(session_id, memory, result, response)
     client = get_default_closiro_client()
 
     candidates = []
-    if getattr(result, "next_agent", "") == "escalation_agent":
+    if f"call-started:{session_id}" not in synced:
+        candidates.append(build_call_started_payload(session_id, payload))
+    if escalation_active:
         candidates.append(build_escalation_payload(session_id, payload))
-    if response.booking.get("booking_id"):
+    call_ended_already_synced = any(key.startswith(f"call-ended:{session_id}:") for key in synced)
+    if _should_sync_closiro_call_ended(response, escalation_active, escalation) and not call_ended_already_synced:
         candidates.append(build_call_ended_payload(session_id, payload))
 
     for event in candidates:
@@ -1190,6 +1328,8 @@ def chat(request: ChatRequest) -> ChatResponse:
     _latency_ms = (time.perf_counter() - _t0) * 1000
     _mem_after = dict(runtime.inbound.memory.data)    # snapshot AFTER dispatch
     _dev_trace(request.session_id, message, result, _mem_before, _mem_after, _latency_ms)
+    _escalation = dict(getattr(result, "escalation", {}) or runtime.inbound.memory.data.get("escalation_state") or {})
+    _ensure_escalation_handoff_summary(runtime.inbound.memory.data, result, None, _escalation)
     reporting = _reporting_payload(
         request.session_id,
         result,

@@ -176,18 +176,6 @@ class BookingAgent:
             )
         start_turn = time.time()
         self.memory.add_turn("customer", message)
-
-        if self.memory.data.get("completed_booking"):
-            response = "Great. Thanks for choosing Breakout. Have a wonderful day."
-            return self._finalize_response(response, message, start_turn, self._booking_result)
-
-        if self._state == self._STATE_COORDINATION:
-            response, booking_result = self._handle_coordination(message)
-            return self._finalize_response(response, message, start_turn, booking_result)
-        if self._state == self._STATE_WAITING_FOR_BOOKING_REF:
-            response, booking_result = self._handle_booking_reference(message)
-            return self._finalize_response(response, message, start_turn, booking_result)
-
         lowered = message.lower()
         normalized_lowered = self.memory.normalize_number_words(message).lower()
 
@@ -197,6 +185,38 @@ class BookingAgent:
 
         if self._is_payment_status_request(lowered):
             response, booking_result = self._handle_payment_status_request()
+            return self._finalize_response(response, message, start_turn, booking_result)
+
+        if self.memory.data.get("completed_booking"):
+            response = "Great. Thanks for choosing Breakout. Have a wonderful day."
+            return self._finalize_response(response, message, start_turn, self._booking_result)
+
+        if self._state in (self._STATE_BOOKING_CONFIRMED, self._STATE_CLOSED) and (
+            self._booking_result or self.memory.data.get("booking_id")
+        ):
+            response, booking_result = self._handle_post_booking(message)
+            return self._finalize_response(response, message, start_turn, booking_result)
+
+        if self._is_in_progress_close_request(message):
+            response = self._close_in_progress_booking()
+            return self._finalize_response(response, message, start_turn, None)
+
+        if self._is_pause_request(message):
+            response = self._pause_in_progress_booking()
+            self.memory.add_turn("agent", response)
+            return AgentResponse(
+                response=response,
+                intent=str(self.memory.data.get("intent") or "escape_room_inquiry"),
+                next_agent="inbound_agent",
+                should_handoff=False,
+                state=self.memory.as_state(),
+            )
+
+        if self._state == self._STATE_COORDINATION:
+            response, booking_result = self._handle_coordination(message)
+            return self._finalize_response(response, message, start_turn, booking_result)
+        if self._state == self._STATE_WAITING_FOR_BOOKING_REF:
+            response, booking_result = self._handle_booking_reference(message)
             return self._finalize_response(response, message, start_turn, booking_result)
 
         if self._is_name_lookup(lowered):
@@ -1330,11 +1350,12 @@ class BookingAgent:
                 if price.get("final_price") is not None
                 else ""
             )
+            delivery_note = self._payment_delivery_note(whatsapp_delivery, payment_url)
             return (
                 f"I've reserved your slot — {room} at {location}, {date} at {matched}. "
                 f"Booking ID {booking_id}. Reference {booking_reference}. "
                 f"{price_note} "
-                "Sending the payment link to your WhatsApp — valid for 15 minutes. "
+                f"{delivery_note} "
                 "Your booking will be confirmed once payment is completed. "
                 "I can also help with food options, parking, or arrival guidance."
             ), booking_result
@@ -1349,8 +1370,7 @@ class BookingAgent:
                 f"{participants} {'guest' if str(participants) == '1' else 'guests'} "
                 f"at {location} on {date} at {matched}. "
                 f"Your reference number is {booking_reference}. "
-                "I've sent the payment link on WhatsApp. "
-                "The payment link stays active for 15 minutes. "
+                f"{self._payment_delivery_note(whatsapp_delivery, payment_url)} "
                 "Once payment is completed, your booking will be confirmed. "
                 "Have a great time. "
                 "I can also help with food options, parking, or arrival guidance."
@@ -1361,6 +1381,18 @@ class BookingAgent:
             f"on {date} at {matched}. Your checkout reference is {booking_id}. "
             f"The booking will be confirmed after checkout is completed. {self._concierge_follow_up()}"
         ), booking_result
+
+    @staticmethod
+    def _payment_delivery_note(delivery: dict[str, Any], payment_url: str) -> str:
+        if delivery.get("sent"):
+            return "I've sent the payment link on WhatsApp. The payment link stays active for 15 minutes."
+        if payment_url:
+            if delivery.get("error") == "missing_configuration" or delivery.get("reason") == "missing_configuration":
+                return f"WhatsApp delivery is not configured. Payment link: {payment_url}. The link is valid for 15 minutes."
+            return f"WhatsApp delivery could not be confirmed. Payment link: {payment_url}. The link is valid for 15 minutes."
+        if delivery.get("error") == "missing_configuration" or delivery.get("reason") == "missing_configuration":
+            return "WhatsApp delivery is not configured. The payment link is saved with the booking."
+        return "The payment link is saved with the booking and stays active for 15 minutes."
 
     def _capture_price_breakdown(self, booking_result: dict[str, Any]) -> None:
         """Persist Kreeda's authoritative total without blocking a successful booking."""
@@ -1886,7 +1918,9 @@ class BookingAgent:
             self.memory.data["last_discussed_topic"] = "packages"
         self.memory.save()
 
-    def _append_booking_resume(self, answer: str) -> str:
+    def _append_booking_resume(self, answer: str, *, gentle: bool = False) -> str:
+        if gentle:
+            return f"{answer} I can keep going with the booking whenever you're ready."
         if not self.memory.data.get("location"):
             return f"{answer} Which location would you prefer?"
         if not self.memory.data.get("preferred_date"):
@@ -2197,6 +2231,58 @@ class BookingAgent:
             return "I couldn't verify that cancellation, so I haven't marked the booking as cancelled."
         self._state = self._STATE_CLOSED
         return f"I've successfully cancelled your booking {booking_ref}."
+
+    @staticmethod
+    def _normalised_control_text(message: str) -> str:
+        return re.sub(r"[^a-z0-9\s']", " ", message.lower()).strip()
+
+    @classmethod
+    def _is_pause_request(cls, message: str) -> bool:
+        cleaned = cls._normalised_control_text(message)
+        inquiry_terms = {
+            "price", "pricing", "cost", "room", "rooms", "slot", "slots", "availability",
+            "available", "parking", "food", "cancel", "reschedule", "how", "what", "where",
+            "when", "why", "which", "is", "are", "do", "does", "can", "could",
+        }
+        if "?" in message or any(term in cleaned.split() for term in inquiry_terms):
+            return False
+        return bool(
+            re.fullmatch(r"(?:no\s+)?wait|hold\s+on|pause|not\s+now|later", cleaned)
+            or re.search(r"\b(?:no\s+wait|hold\s+on|pause|not\s+now|later|need\s+to\s+think)\b", cleaned)
+        )
+
+    @classmethod
+    def _is_in_progress_close_request(cls, message: str) -> bool:
+        cleaned = cls._normalised_control_text(message)
+        inquiry_terms = {
+            "price", "pricing", "cost", "room", "rooms", "slot", "slots", "availability",
+            "available", "parking", "food", "cancel", "reschedule", "how", "what", "where",
+            "when", "why", "which",
+        }
+        has_inquiry = any(term in cleaned.split() for term in inquiry_terms)
+        close_patterns = (
+            r"\b(?:thanks|thank\s+you|bye|goodbye)\b",
+            r"\b(?:that'?s|that\s+is)\s+all\b",
+            r"\ball\s+set\b",
+            r"\b(?:we'?re|we\s+are|i'?m|i\s+am)\s+good\b",
+            r"\bnothing\s+else\b",
+        )
+        return not has_inquiry and any(re.search(pattern, cleaned) for pattern in close_patterns)
+
+    def _pause_in_progress_booking(self) -> str:
+        self.memory.data["current_workflow"] = "general"
+        self.memory.data["booking_paused"] = True
+        self.memory.save()
+        return "No problem. I've paused the booking details we have so far. What would you like to ask?"
+
+    def _close_in_progress_booking(self) -> str:
+        self._state = self._STATE_CLOSED
+        self.memory.data["conversation_closed"] = True
+        self.memory.data["conversation_status"] = "closed"
+        self.memory.data["current_workflow"] = "general"
+        self.memory.data["booking_paused"] = False
+        self.memory.save()
+        return "Thanks for chatting with Breakout. I've saved the details we discussed, and you can come back anytime to finish the booking."
 
     def _clear_selected_slot(self) -> None:
         self._selected_slot = ""

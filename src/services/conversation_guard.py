@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from ..core.agent_response import AgentResponse
 from ..memory.conversation_memory import ConversationMemory
+from .intent_detector import is_explicit_birthday_package_request
 from .venue_policy import get_venue_policy
 from .recommendation_engine import RecommendationEngine
 
@@ -96,7 +97,6 @@ class ConversationGuard:
             "parking",
             "payment",
             "policy",
-            "packages",
             "slot_comparison",
         }:
             return
@@ -105,7 +105,7 @@ class ConversationGuard:
         intent = current
         if re.search(r"\b(?:corporate|team outing|office|employees|company event|team members|staff)\b", lowered):
             intent = "corporate_event"
-        elif re.search(r"\b(?:birthday|birthdays|bday)\b", lowered):
+        elif is_explicit_birthday_package_request(lowered):
             intent = "birthday_party"
         if not intent or intent == "general_faq":
             if (
@@ -208,7 +208,7 @@ class ConversationGuard:
             return GuardDecision(self._append_resume(self._parking_answer()), "parking", active_agent == "booking_agent")
         if self._is_cancellation_or_late_refund(lowered):
             return GuardDecision(self._policy_answer(lowered), "policy")
-        if "package" in lowered or "packages" in lowered:
+        if ("package" in lowered or "packages" in lowered) and not self._is_negated_birthday_package_context(lowered):
             return GuardDecision(self._package_answer(lowered), "packages")
         return None
 
@@ -493,10 +493,17 @@ class ConversationGuard:
 
     @staticmethod
     def _is_pause_or_callback(lowered: str) -> bool:
+        inquiry_terms = {
+            "price", "pricing", "cost", "room", "rooms", "slot", "slots", "availability",
+            "available", "parking", "food", "cancel", "reschedule", "how", "what", "where",
+            "when", "why", "which", "is", "are", "do", "does", "can", "could",
+        }
+        if "?" in lowered or any(term in lowered.split() for term in inquiry_terms):
+            return False
         return bool(
             re.search(
                 r"\b(?:i'?ll|i will|we'?ll|we will)\s+(?:let\s+you\s+know|call\s+back|get\s+back|confirm\s+later)\b"
-                r"|\b(?:not\s+now|later|need\s+to\s+think|will\s+decide)\b",
+                r"|\b(?:not\s+now|later|need\s+to\s+think|will\s+decide|no\s+wait|wait|hold\s+on|pause)\b",
                 lowered,
             )
         )
@@ -724,6 +731,10 @@ class ConversationGuard:
         if "birthday" in lowered:
             return "Birthday packages can combine escape rooms with party support and optional food. How many guests are expected?"
         return "Packages depend on event type, location, group size, and food needs. What type of event is this for?"
+
+    @staticmethod
+    def _is_negated_birthday_package_context(lowered: str) -> bool:
+        return "birthday" in lowered and not is_explicit_birthday_package_request(lowered)
 
     def _record_rejection_if_needed(self, lowered: str) -> None:
         if not re.search(r"\b(?:not this|not that|not murder mystery|not hostage|not classified|not undercover|not bomb defusal|don't like|dont like|do not like|don't want|dont want|do not want|any of these|same things|another option|what else|already played|second best)\b", lowered):

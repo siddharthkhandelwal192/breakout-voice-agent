@@ -77,6 +77,29 @@ _COUPLE_PACKAGE_TERMS = (
     "surprise setup", "flowers", "balloons", "cake package",
 )
 
+_BIRTHDAY_PACKAGE_TERMS = (
+    "birthday package",
+    "birthday party",
+    "bday party",
+    "birthday event",
+    "birthday celebration",
+    "birthday planning",
+    "birthday setup",
+    "kids party",
+    "child birthday",
+    "children birthday",
+    "cake package",
+)
+
+_NEGATED_BIRTHDAY_PACKAGE_PATTERNS = (
+    r"\b(?:not|no|without)\s+(?:a\s+)?(?:birthday|bday)\s+(?:party\s+)?package\b",
+    r"\b(?:do\s+not|don't|dont)\s+want\s+(?:a\s+)?(?:birthday|bday)\s+(?:party\s+)?package\b",
+    r"\b(?:birthday|bday)\s+is\s+(?:only|just)\s+(?:the\s+)?occasion\b",
+    r"\boccasion\s+is\s+(?:only\s+|just\s+)?(?:a\s+)?(?:birthday|bday)\b",
+    r"\b(?:birthday|bday)\b.*\bnot\s+(?:a\s+)?(?:birthday|bday)\s+(?:party\s+)?package\b",
+    r"\b(?:normal|regular)\s+escape[-\s]+room\b.*\bnot\s+(?:a\s+)?(?:birthday|bday)\s+(?:party\s+)?package\b",
+)
+
 _BOOKING_TRIGGERS = re.compile(
     r"\b(?:i want to book|want to book|can i book|book it|book now|book a|book for|reserve a|i want to reserve|how do i book|how can i book|how to book|how do you book|how do we book|book that)\b",
     re.IGNORECASE,
@@ -128,6 +151,20 @@ def _is_escape_room_follow_up(text: str) -> bool:
             "whitefield",
             "koramangala",
             "jp nagar",
+        )
+    )
+
+
+def is_explicit_birthday_package_request(text: str) -> bool:
+    lowered = re.sub(r"\s+", " ", text.lower()).strip()
+    if any(re.search(pattern, lowered) for pattern in _NEGATED_BIRTHDAY_PACKAGE_PATTERNS):
+        return False
+    if any(term in lowered for term in _BIRTHDAY_PACKAGE_TERMS):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:package|event|party|planning|setup)\s+(?:for|around|on)?\s*(?:a\s+)?(?:birthday|bday)\b",
+            lowered,
         )
     )
 
@@ -189,7 +226,7 @@ class IntentDetector:
     # ---- keyword taxonomy ----
     STRONG_TOPIC_TERMS: Dict[str, tuple] = {
         "escape_room_inquiry": ("escape room", "room recommendation", "which room", "game", "puzzle", "hardest room"),
-        "birthday_party":      ("birthday", "bday", "cake"),
+        "birthday_party":      _BIRTHDAY_PACKAGE_TERMS,
         "corporate_event":     ("corporate", "office", "team building", "employee", "employees", "company", "hr", "team outing"),
         "bachelor_party":      ("bachelor", "stag", "groom"),
         "farewell_party":      ("farewell", "send off", "last day", "goodbye party"),
@@ -201,7 +238,7 @@ class IntentDetector:
     # Ordered: more specific intents first to prevent early-exit on generic terms
     PATTERNS: list[tuple[str, tuple]] = [
         ("cancellation_request", ("cancel", "cancellation", "refund", "reschedule", "postpone")),
-        ("birthday_party",       ("birthday", "bday", "cake", "kids party", "child birthday")),
+        ("birthday_party",       _BIRTHDAY_PACKAGE_TERMS),
         ("bachelor_party",       ("bachelor", "stag", "boys party", "groom")),
         ("farewell_party",       ("farewell", "send off", "last day", "goodbye party")),
         ("couple_event",         _COUPLE_PACKAGE_TERMS),
@@ -264,7 +301,7 @@ class IntentDetector:
             if _BOOKING_EVENT_HINTS.search(text):
                 if "corporate" in text or "office" in text or "company" in text or "employee" in text:
                     detected_intent = "corporate_event"
-                elif "birthday" in text or "bday" in text:
+                elif is_explicit_birthday_package_request(text):
                     detected_intent = "birthday_party"
                 elif any(term in text for term in _COUPLE_PACKAGE_TERMS):
                     detected_intent = "couple_event"
@@ -369,6 +406,8 @@ class IntentDetector:
                 else:
                     match = keyword in text
                 if match:
+                    if intent == "birthday_party" and not is_explicit_birthday_package_request(text):
+                        continue
                     if previous_intent and previous_intent not in ("general_faq", intent):
                         if not self._is_clear_topic_switch(text, intent):
                             return IntentResult(

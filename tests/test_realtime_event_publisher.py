@@ -245,6 +245,25 @@ def test_realtime_failure_does_not_fail_booking_or_conversation(tmp_path: Path, 
     assert response.json()["payment"]["payment_url"] == "https://pay.example/order?pr=true"
 
 
+def test_existing_escalation_handoff_is_written_to_memory_before_publish() -> None:
+    memory: dict[str, Any] = {}
+    handoff = {"summary": "Customer requested manager help.", "action_items": ["Call customer"]}
+    result = SimpleNamespace(next_agent="escalation_agent", handoff_summary=handoff)
+    response = api_app.ChatResponse(response="I will connect you.", next_agent="escalation_agent")
+
+    ensured = api_app._ensure_escalation_handoff_summary(
+        memory,
+        result,
+        response,
+        {"escalate": True, "reason": "Customer explicitly requested a human representative"},
+    )
+
+    assert ensured == handoff
+    assert memory["handoff_summary"] == handoff
+    assert result.handoff_summary == handoff
+    assert response.handoff_summary == handoff
+
+
 def test_negative_sentiment_publishes_high_priority_escalation_business_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -269,6 +288,14 @@ def test_negative_sentiment_publishes_high_priority_escalation_business_state(
     escalation_payload = escalation_event["payload"]["escalation_payload"]
     assert escalation_payload["escalation_reason"] == "Customer anger detected"
     assert escalation_payload["confidence_score"] > 0.0
+    events = [item["event"] for item in publisher.events]
+    assert events.index("escalation.created") < events.index("summary.ready") < events.index("call.ended")
+    assert events.count("call.ended") == 1
+    summary_event = next(item for item in publisher.events if item["event"] == "summary.ready")
+    assert summary_event["payload"]["conversation_summary"]["outcome"] == "escalated"
+    assert summary_event["payload"]["handoff_summary"]["escalation"]["required"] is True
+    call_ended_event = next(item for item in publisher.events if item["event"] == "call.ended")
+    assert call_ended_event["payload"]["outcome"] == "escalated"
 
 
 def test_wati_inbound_publishes_transcript_chunks_to_realtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

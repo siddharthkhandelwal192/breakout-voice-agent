@@ -46,6 +46,33 @@ def _inbound(memory: ConversationMemory) -> InboundAgent:
     )
 
 
+def test_birthday_occasion_does_not_route_normal_booking_to_package(tmp_path: Path) -> None:
+    memory = _memory(tmp_path)
+    agent = _inbound(memory)
+
+    result = agent.handle_message(
+        "It is for a birthday, but just a normal escape room booking, not a birthday package."
+    )
+
+    assert memory.data["intent"] == "escape_room_inquiry"
+    assert memory.data["event_type"] == "Escape Room"
+    assert "birthday packages" not in result.response.lower()
+    assert "how many guests" not in result.response.lower()
+
+
+def test_explicit_birthday_package_guard_records_event_flow(tmp_path: Path) -> None:
+    memory = ConversationMemory(tmp_path / "session.json")
+    agent = _inbound(memory)
+
+    result = agent.handle_message("I want to organise a birthday party package for 25 people.")
+
+    assert memory.data["intent"] == "birthday_party"
+    assert memory.data["event_type"] == "Birthday Party"
+    assert memory.data["participants"] == 25
+    assert "25 guests" in result.response.lower()
+    assert "which location" in result.response.lower()
+
+
 RECOMMENDATION_SCENARIOS = [
     "What would you recommend?",
     "What do you recommend?",

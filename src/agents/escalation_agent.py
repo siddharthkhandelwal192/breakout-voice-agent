@@ -93,7 +93,7 @@ class EscalationAgent:
 
         recent = self.memory.data.get("sentiment_history", [])[-3:]
         negative_count = sum(
-            1 for item in recent if item.get("sentiment") in {"frustrated", "angry"}
+            1 for item in recent if item.get("sentiment") in {"frustrated", "angry", "negative", "very_negative"}
         )
         recent_agent_turns = [
             re.sub(r"\s+", " ", str(turn.get("content", "")).lower()).strip()
@@ -107,7 +107,7 @@ class EscalationAgent:
         )
         explicit_loop_complaint = any(phrase in lowered for phrase in self.MISUNDERSTANDING)
         explicit_negative_signal = (
-            sentiment.sentiment in {"frustrated", "angry", "upset", "urgent"}
+            sentiment.sentiment in {"frustrated", "angry", "negative", "very_negative", "upset", "urgent"}
             or explicit_loop_complaint
         )
         profile_high_risk = getattr(sentiment, "sentiment_profile", {}).get("escalation_risk") == "high"
@@ -120,6 +120,8 @@ class EscalationAgent:
             reason = "Customer requested a refund"
         elif sentiment.sentiment == "angry":
             reason = "Customer anger detected"
+        elif sentiment.sentiment in {"negative", "very_negative"} and profile_high_risk:
+            reason = "High negative sentiment detected"
         elif profile_high_risk and explicit_negative_signal:
             reason = "High conversation-wide escalation risk"
         elif (sentiment.escalation_recommended and explicit_negative_signal) or negative_count >= 2:
@@ -207,10 +209,10 @@ class EscalationAgent:
             return "high", "Immediately alert on-site staff or emergency services and contact the customer"
         if "refund" in lowered:
             return "high", "Review booking/payment context and contact customer about refund request"
-        if "human" in lowered:
-            return "medium", "Connect customer to a human representative with full call context"
         if getattr(sentiment, "sentiment_profile", {}).get("escalation_risk") == "high":
             return "high", "Manager should review and contact customer before the issue escalates"
+        if "human" in lowered:
+            return "medium", "Connect customer to a human representative with full call context"
         if "frustration" in lowered or "anger" in lowered or "loop" in lowered:
             return "medium", "Human should take over or send a corrective follow-up"
         return "medium", "Manager should review the conversation"

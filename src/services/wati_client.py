@@ -27,6 +27,7 @@ class WatiConfig:
     template_path: str = "/api/v2/sendTemplateMessage"
     broadcast_name: str = "booking_payment"
     sender_number: str = ""
+    auth_scheme: str = "Bearer"
 
     @classmethod
     def from_env(cls) -> "WatiConfig | None":
@@ -56,6 +57,7 @@ class WatiConfig:
                 "WATI_BROADCAST_NAME", "booking_payment"
             ).strip() or "booking_payment",
             sender_number=os.environ.get("WATI_SENDER_NUMBER", "").strip(),
+            auth_scheme=os.environ.get("WATI_AUTH_SCHEME", "Bearer").strip(),
         )
 
     @staticmethod
@@ -139,7 +141,7 @@ class WatiClient:
 
         url = self._send_url(normalized_phone, clean_text)
         headers = {
-            "Authorization": f"Bearer {self.config.access_token}",
+            "Authorization": self._authorization_value(),
             "Accept": "application/json",
         }
         last_error = ""
@@ -222,7 +224,7 @@ class WatiClient:
         message_text = self._message_text(payload)
         url = self._send_url(phone, message_text)
         headers = {
-            "Authorization": f"Bearer {self.config.access_token}",
+            "Authorization": self._authorization_value(),
             "Accept": "application/json",
         }
 
@@ -347,7 +349,7 @@ class WatiClient:
         if self.config.sender_number:
             request_body["channel_number"] = self._normalise_phone(self.config.sender_number)
         headers = {
-            "Authorization": f"Bearer {self.config.access_token}",
+            "Authorization": self._authorization_value(),
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
@@ -442,6 +444,13 @@ class WatiClient:
             path = path.replace("{phone}", phone)
         separator = "&" if "?" in path else "?"
         return f"{self.config.base_url}{path}{separator}{query}"
+
+    def _authorization_value(self) -> str:
+        assert self.config is not None
+        scheme = self.config.auth_scheme.strip()
+        if not scheme or scheme.lower() in {"raw", "none"}:
+            return self.config.access_token
+        return f"{scheme} {self.config.access_token}"
 
     @staticmethod
     def _message_text(payload: dict[str, Any]) -> str:

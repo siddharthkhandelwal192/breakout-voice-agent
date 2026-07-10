@@ -107,6 +107,33 @@ def test_wati_client_sends_session_message_with_env_credentials(monkeypatch) -> 
     assert "Please+complete+payment+within+15+minutes." in calls[0]["url"]
 
 
+def test_wati_client_can_send_raw_authorization_token(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    class FakeResponse:
+        status_code = 200
+        text = '{"result":true,"messageId":"wamid.123"}'
+
+    def fake_post(url, headers, timeout):
+        calls.append({"url": url, "headers": headers, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setattr("src.services.wati_client.requests.post", fake_post)
+    client = WatiClient(
+        WatiConfig(
+            access_token="test-token",
+            base_url="https://wati.example",
+            auth_scheme="raw",
+            max_attempts=1,
+        )
+    )
+
+    result = client.send_booking_payment_link(_payload())
+
+    assert result.sent is True
+    assert calls[0]["headers"]["Authorization"] == "test-token"
+
+
 def test_wati_client_retries_transient_errors(monkeypatch) -> None:
     attempts = {"count": 0}
 
@@ -260,7 +287,7 @@ def test_wati_send_invoked_after_booking(monkeypatch, tmp_path: Path) -> None:
     response, booking_result = agent._prepare_selected_booking("6:15 PM")
 
     assert booking_result["booking_id"] == "bk_123"
-    assert "Sending the payment link" in response
+    assert "I've sent the payment link on WhatsApp" in response
     assert "Total price: INR 2520" in response
     assert booking_result["price_breakdown"]["discount"] == 280
     assert memory.data["price_breakdown"]["final_price"] == 2520
@@ -323,6 +350,33 @@ def test_booking_succeeds_even_if_wati_temporarily_fails(monkeypatch, tmp_path: 
     assert booking_result["whatsapp"]["sent"] is False
     assert booking_result["whatsapp"]["status_code"] == 503
     assert booking_result["whatsapp"]["reason"]
+    assert "WhatsApp delivery could not be confirmed" in response
+    assert "Payment link: https://pay.example/link" in response
+
+
+def test_booking_does_not_claim_whatsapp_delivery_when_wati_is_unconfigured(monkeypatch, tmp_path: Path) -> None:
+    memory = _booking_memory(tmp_path)
+    agent = _booking_agent_with_result(memory)
+    monkeypatch.setattr(
+        "src.agents.booking_agent.WatiClient.send_booking_payment_link",
+        lambda _client, _payload: WatiSendResult(
+            attempted=False,
+            sent=False,
+            reason="missing_configuration",
+        ),
+    )
+
+    response, booking_result = agent._prepare_selected_booking("6:15 PM")
+
+    assert booking_result["booking_id"] == "bk_123"
+    assert booking_result["confirmed"] is True
+    assert booking_result["whatsapp"]["attempted"] is False
+    assert booking_result["whatsapp"]["sent"] is False
+    assert booking_result["whatsapp"]["reason"] == "missing_configuration"
+    assert "WhatsApp delivery is not configured" in response
+    assert "Payment link: https://pay.example/link" in response
+    assert "I've sent the payment link on WhatsApp" not in response
+    assert "Sending the payment link" not in response
 
 
 def _booking_memory(tmp_path: Path) -> ConversationMemory:

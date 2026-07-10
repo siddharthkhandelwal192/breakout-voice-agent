@@ -45,7 +45,7 @@ def _duration_seconds(chat_payload: dict[str, Any]) -> int:
 def _base_payload(session_id: str, chat_payload: dict[str, Any]) -> dict[str, Any]:
     conversation_summary = _dict(chat_payload.get("conversation_summary"))
     booking = _dict(chat_payload.get("booking"))
-    return {
+    payload = {
         "session_id": session_id,
         "call_id": conversation_summary.get("conversation_id") or session_id,
         "booking": booking,
@@ -67,6 +67,10 @@ def _base_payload(session_id: str, chat_payload: dict[str, Any]) -> dict[str, An
         "booking_reference": booking.get("reference") or booking.get("booking_id") or "",
         "payment_url": _dict(chat_payload.get("payment")).get("payment_url") or "",
     }
+    org_id = chat_payload.get("org_id")
+    if isinstance(org_id, int):
+        payload["org_id"] = org_id
+    return payload
 
 
 def _float_score(value: Any) -> float:
@@ -184,6 +188,31 @@ def build_call_ended_payload(session_id: str, chat_payload: dict[str, Any]) -> C
         endpoint="/api/v1/webhooks/vapi/call-ended",
         body=body,
         sync_key=f"call-ended:{session_id}:{body.get('booking_reference') or body.get('outcome')}",
+    )
+
+
+def build_call_started_payload(session_id: str, chat_payload: dict[str, Any]) -> ClosiroWebhookPayload:
+    body = _base_payload(session_id, chat_payload)
+    customer_details = _dict(chat_payload.get("customer_details"))
+    summary = _dict(chat_payload.get("conversation_summary"))
+    body.update(
+        {
+            "phone_number": (
+                customer_details.get("phone")
+                or summary.get("phone")
+                or _dict(chat_payload.get("customer_profile")).get("phone")
+                or ""
+            ),
+            "started_at": str(chat_payload.get("started_at") or chat_payload.get("timestamp") or _utc_now()),
+            "direction": str(chat_payload.get("direction") or "inbound"),
+            "timestamp": _unix_timestamp(),
+        }
+    )
+    return ClosiroWebhookPayload(
+        event_type="call-started",
+        endpoint="/api/v1/webhooks/vapi/call-started",
+        body=body,
+        sync_key=f"call-started:{session_id}",
     )
 
 

@@ -159,6 +159,23 @@ def test_sentiment_detects_not_helping_and_angry_phrasing(tmp_path: Path) -> Non
     assert angry.sentiment == "angry"
 
 
+def test_sentiment_detects_explicit_unhappy_customer_language(tmp_path: Path) -> None:
+    memory = _memory(tmp_path)
+    agent = SentimentAgent(memory)
+
+    sentiment = agent.analyze("I'm extremely unhappy.", stage="booking")
+    follow_up = agent.analyze("I want to speak to a manager.", stage="booking")
+    escalation = EscalationAgent(memory).evaluate("I want to speak to a manager.", follow_up)
+
+    assert sentiment.sentiment == "very_negative"
+    assert sentiment.to_dict()["current_sentiment"] == "Very Negative"
+    assert sentiment.to_dict()["escalation_risk"] == "high"
+    assert follow_up.sentiment == "frustrated"
+    assert follow_up.to_dict()["escalation_risk"] == "high"
+    assert escalation.escalate is True
+    assert escalation.priority == "high"
+
+
 def test_cooperative_faq_sequence_does_not_create_escalation_risk(tmp_path: Path) -> None:
     memory = _memory(tmp_path)
     agent = SentimentAgent(memory)

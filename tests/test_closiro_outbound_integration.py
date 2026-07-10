@@ -5,6 +5,7 @@ import hmac
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -129,6 +130,53 @@ def test_call_ended_payload_contains_frontend_contract_objects() -> None:
     assert payload.body["evaluation"]["score"] == 93
     assert payload.body["conversation_history"][0]["text"] == "Book"
     assert isinstance(payload.body["timestamp"], int)
+
+
+def test_reporting_summary_includes_closiro_persisted_intelligence_fields() -> None:
+    result = SimpleNamespace(
+        transcript=[
+            {"role": "customer", "text": "I want to book."},
+            {"role": "agent", "text": "I can help."},
+        ],
+        sentiment_analysis={
+            "overall_sentiment": "Positive",
+            "sentiment_journey": [{"turn": 1, "sentiment": "Positive"}],
+            "frustration_score": 0,
+        },
+        escalation={},
+        handoff_summary=None,
+        ai_summary={
+            "summary": "Customer completed a booking.",
+            "key_takeaways": ["Room selected"],
+            "action_items": ["Send booking confirmation"],
+        },
+        intent="escape_room_inquiry",
+        response="Done.",
+        follow_up_recommendations=["Offer arrival guidance"],
+    )
+    memory = {
+        "booking_id": "bk_test",
+        "customer_name": "Siddharth",
+        "phone": "9982151357",
+        "location": "Whitefield",
+        "room": "Murder Mystery",
+        "preferred_date": "Tomorrow",
+        "selected_slot": "7:00 PM",
+        "paymentStatus": "UNPAID",
+        "sentiment": "positive",
+    }
+
+    payload = api_app._reporting_payload("summary-contract", result, memory, 12.3)
+
+    summary = payload["conversation_summary"]
+    assert summary["resolution_status"] == "booking_reserved"
+    assert summary["full_summary"] == "Customer completed a booking."
+    assert summary["key_takeaways"] == ["Room selected"]
+    assert summary["action_items"] == ["Send booking confirmation"]
+    assert summary["sentiment_journey"] == [{"turn": 1, "sentiment": "Positive"}]
+    assert summary["overall_sentiment"] == "Positive"
+    assert summary["follow_up_recommendation"] == "Offer arrival guidance"
+    assert summary["customer_frustration"] is False
 
 
 def test_escalation_payload_uses_tool_call_shape_and_handoff_data() -> None:
@@ -295,8 +343,37 @@ def test_call_ended_sync_is_sent_once_after_booking(tmp_path: Path, monkeypatch:
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert [payload.event_type for payload in sent] == ["call-ended"]
-    assert sent[0].body["booking"]["booking_id"] == "bk_test"
+    assert [payload.event_type for payload in sent] == ["call-started", "call-ended"]
+    assert sent[0].endpoint == "/api/v1/webhooks/vapi/call-started"
+    assert sent[1].body["booking"]["booking_id"] == "bk_test"
+
+
+def test_closiro_sync_includes_numeric_org_id_when_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    monkeypatch.setenv("CLOSIRO_DEFAULT_ORG_ID", "1")
+    sent: list[ClosiroWebhookPayload] = []
+
+    def fake_dispatch(message, inbound, booking, active_agent):
+        return _booking_result(inbound, message), booking, "booking_agent"
+
+    class FakeClosiroClient:
+        def send(self, payload):
+            sent.append(payload)
+            return ClosiroSyncResult(
+                attempted=True,
+                sent=True,
+                status_code=200,
+                endpoint=payload.endpoint,
+                event_type=payload.event_type,
+            )
+
+    monkeypatch.setattr(api_app, "dispatch", fake_dispatch)
+    monkeypatch.setattr(api_app, "get_default_closiro_client", lambda: FakeClosiroClient())
+
+    response = client.post("/chat", json={"session_id": "org-sync", "message": "book"})
+
+    assert response.status_code == 200
+    assert [payload.body["org_id"] for payload in sent] == [1, 1]
 
 
 def test_escalation_sync_is_sent_immediately_when_next_agent_escalates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,8 +398,137 @@ def test_escalation_sync_is_sent_immediately_when_next_agent_escalates(tmp_path:
     monkeypatch.setattr(api_app, "get_default_closiro_client", lambda: FakeClosiroClient())
 
     response = client.post("/chat", json={"session_id": "escalation-sync", "message": "human please"})
+    repeat = client.post("/chat", json={"session_id": "escalation-sync", "message": "still need a human"})
 
     assert response.status_code == 200
-    assert [payload.event_type for payload in sent] == ["escalation"]
-    assert sent[0].body["reason"] == "Customer explicitly requested a human"
-    assert sent[0].body["handoff_summary"]["summary"] == "Customer requested a human."
+    assert repeat.status_code == 200
+    assert [payload.event_type for payload in sent] == ["call-started", "escalation", "call-ended"]
+    assert sent[1].body["reason"] == "Customer explicitly requested a human"
+    assert sent[1].body["handoff_summary"]["summary"] == "Customer requested a human."
+    assert sent[2].body["outcome"] == "escalated"
+    assert sent[2].body["handoff_summary"]["summary"] == "Customer requested a human."
+    assert sent[2].body["conversation_summary"]["outcome"] == "escalated"
+
+
+def test_frustration_escalation_waits_for_terminal_human_request_before_call_ended(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    sent: list[ClosiroWebhookPayload] = []
+
+    def fake_dispatch(message, inbound, booking, active_agent):
+        inbound.memory.add_turn("customer", message)
+        inbound.memory.add_turn("agent", "I'll help with that.")
+        human_request = "manager" in message.lower()
+        escalation = {
+            "escalate": True,
+            "reason": (
+                "Customer explicitly requested a human representative"
+                if human_request
+                else "Customer anger detected"
+            ),
+            "priority": "high",
+            "trigger": "human_request" if human_request else "frustration",
+        }
+        return AgentResponse(
+            response="I'll connect you with our team." if human_request else "I understand this has been frustrating.",
+            intent="human_request" if human_request else "general_faq",
+            next_agent="escalation_agent",
+            should_handoff=True,
+            state=dict(inbound.memory.data),
+            escalation=escalation,
+            handoff_summary={"summary": "Escalation context captured.", "action_items": ["Manager follow up"]},
+            ai_summary={"summary": "Customer needs manager support.", "action_items": ["Manager follow up"]},
+            transcript=[
+                {"sequence": index + 1, "speaker_type": turn["role"], "text": turn["content"], "spoken_at_second": index * 1.0}
+                for index, turn in enumerate(inbound.memory.data.get("conversation", []))
+            ],
+        ), booking, "escalation_agent"
+
+    class FakeClosiroClient:
+        def send(self, payload):
+            sent.append(payload)
+            return ClosiroSyncResult(
+                attempted=True,
+                sent=True,
+                status_code=200,
+                endpoint=payload.endpoint,
+                event_type=payload.event_type,
+            )
+
+    monkeypatch.setattr(api_app, "dispatch", fake_dispatch)
+    monkeypatch.setattr(api_app, "get_default_closiro_client", lambda: FakeClosiroClient())
+
+    first = client.post("/chat", json={"session_id": "frustration-then-manager", "message": "This service is terrible."})
+    second = client.post("/chat", json={"session_id": "frustration-then-manager", "message": "I want a manager."})
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert [payload.event_type for payload in sent] == ["call-started", "escalation", "call-ended"]
+    assert sent[1].body["reason"] == "Customer anger detected"
+    assert sent[2].body["conversation_summary"]["outcome"] == "escalated"
+    assert len(sent[2].body["conversation_history"]) == 4
+
+
+def test_interrupted_non_booking_conversation_can_close_and_sync_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    sent: list[ClosiroWebhookPayload] = []
+
+    class FakeClosiroClient:
+        def send(self, payload):
+            sent.append(payload)
+            return ClosiroSyncResult(
+                attempted=True,
+                sent=True,
+                status_code=200,
+                endpoint=payload.endpoint,
+                event_type=payload.event_type,
+            )
+
+    monkeypatch.setattr(api_app, "get_default_closiro_client", lambda: FakeClosiroClient())
+
+    session_id = "interrupted-close"
+    first = client.post(
+        "/chat",
+        json={
+            "session_id": session_id,
+            "message": "I want to book a normal escape room at Whitefield tomorrow for 2 players.",
+        },
+    )
+    pause = client.post("/chat", json={"session_id": session_id, "message": "No wait."})
+    price = client.post("/chat", json={"session_id": session_id, "message": "What are prices?"})
+    close = client.post("/chat", json={"session_id": session_id, "message": "Thanks, that is all."})
+
+    assert first.status_code == 200
+    assert pause.status_code == 200
+    assert price.status_code == 200
+    assert close.status_code == 200
+    assert "which time" not in price.json()["response"].lower()
+    assert close.json()["conversation_summary"]["resolution_status"] == "closed"
+    assert [payload.event_type for payload in sent] == ["call-started", "call-ended"]
+    assert sent[1].body["conversation_summary"]["resolution_status"] == "closed"
+    assert sent[1].body["conversation_summary"]["booking_id"] == ""
+    assert len(sent[1].body["conversation_history"]) >= 8
+
+
+def test_paused_inbound_conversation_close_uses_recorded_close_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(api_app, "get_default_closiro_client", lambda: type("Noop", (), {"send": lambda self, payload: ClosiroSyncResult(attempted=True, sent=True, status_code=200, endpoint=payload.endpoint, event_type=payload.event_type)})())
+
+    session_id = "paused-inbound-close"
+    client.post("/chat", json={"session_id": session_id, "message": "I want booking."})
+    client.post("/chat", json={"session_id": session_id, "message": "No wait."})
+    close = client.post("/chat", json={"session_id": session_id, "message": "Thanks, that is all."})
+
+    assert close.status_code == 200
+    body = close.json()
+    assert body["conversation_summary"]["resolution_status"] == "closed"
+    assert body["response"].startswith("Thanks for chatting with Breakout.")
+    assert "confirm your name" not in body["response"].lower()
